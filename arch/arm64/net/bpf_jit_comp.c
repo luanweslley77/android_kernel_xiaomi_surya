@@ -27,6 +27,8 @@
 #include <asm/byteorder.h>
 #include <asm/cacheflush.h>
 #include <asm/debug-monitors.h>
+#include <asm/extable.h>
+#include <asm/memory.h>
 #include <asm/set_memory.h>
 
 #include "bpf_jit.h"
@@ -70,6 +72,7 @@ struct jit_ctx {
 	int *offset;
 	__le32 *image;
 	u32 stack_size;
+	u32 exentry_idx;
 };
 
 static inline void emit(const u32 insn, struct jit_ctx *ctx)
@@ -134,7 +137,10 @@ static inline void emit_a64_mov_i(const int is64, const int reg,
 static inline int bpf2a64_offset(int bpf_to, int bpf_from,
 				 const struct jit_ctx *ctx)
 {
-	int to = ctx->offset[bpf_to];
+	/* Offsets here point past an instruction. A branch to insn 0
+	 * targets the start of the body, before the first saved offset.
+	 */
+	int to = bpf_to == -1 ? 0 : ctx->offset[bpf_to];
 	/* -1 to account for the Branch instruction */
 	int from = ctx->offset[bpf_from] - 1;
 
@@ -418,6 +424,34 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn,
 	return 0;
 }
 
+/*
+ * This kernel's arm64 fixup_exception() only redirects the PC. Clear the
+ * result before a faultable load, then resume at the next instruction if
+ * the address was unmapped. The source and destination may be identical.
+ */
+static int add_probe_entry(struct jit_ctx *ctx)
+{
+	struct exception_table_entry *ex;
+	unsigned long pc;
+	long delta;
+
+	if (!ctx->image)
+		return 0;
+	if (!ctx->prog->aux->extable ||
+	    WARN_ON_ONCE(ctx->exentry_idx >= ctx->prog->aux->num_exentries))
+		return -EINVAL;
+
+	ex = &ctx->prog->aux->extable[ctx->exentry_idx++];
+	pc = (unsigned long)&ctx->image[ctx->idx - 1];
+	delta = pc - (unsigned long)&ex->insn;
+	if (delta >= 0 || delta < INT_MIN)
+		return -ERANGE;
+	ex->insn = delta;
+	/* Both the fields and the instructions are four bytes apart. */
+	ex->fixup = delta;
+	return 0;
+}
+
 /* JITs an eBPF instruction.
  * Returns:
  * 0  - successfully JITed an 8-byte eBPF instruction.
@@ -434,7 +468,8 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	const s16 off = insn->off;
 	const s32 imm = insn->imm;
 	const int i = insn - ctx->prog->insnsi;
-	const bool is64 = BPF_CLASS(code) == BPF_ALU64;
+	const bool is64 = BPF_CLASS(code) == BPF_ALU64 ||
+			  BPF_CLASS(code) == BPF_JMP;
 	u8 jmp_cond;
 	s32 jmp_offset;
 
@@ -643,7 +678,17 @@ emit_bswap_uxt:
 	case BPF_JMP | BPF_JSLT | BPF_X:
 	case BPF_JMP | BPF_JSGE | BPF_X:
 	case BPF_JMP | BPF_JSLE | BPF_X:
-		emit(A64_CMP(1, dst, src), ctx);
+	case BPF_JMP32 | BPF_JEQ | BPF_X:
+	case BPF_JMP32 | BPF_JGT | BPF_X:
+	case BPF_JMP32 | BPF_JLT | BPF_X:
+	case BPF_JMP32 | BPF_JGE | BPF_X:
+	case BPF_JMP32 | BPF_JLE | BPF_X:
+	case BPF_JMP32 | BPF_JNE | BPF_X:
+	case BPF_JMP32 | BPF_JSGT | BPF_X:
+	case BPF_JMP32 | BPF_JSLT | BPF_X:
+	case BPF_JMP32 | BPF_JSGE | BPF_X:
+	case BPF_JMP32 | BPF_JSLE | BPF_X:
+		emit(A64_CMP(is64, dst, src), ctx);
 emit_cond_jmp:
 		jmp_offset = bpf2a64_offset(i + off, i, ctx);
 		check_imm19(jmp_offset);
@@ -685,7 +730,8 @@ emit_cond_jmp:
 		emit(A64_B_(jmp_cond, jmp_offset), ctx);
 		break;
 	case BPF_JMP | BPF_JSET | BPF_X:
-		emit(A64_TST(1, dst, src), ctx);
+	case BPF_JMP32 | BPF_JSET | BPF_X:
+		emit(A64_TST(is64, dst, src), ctx);
 		goto emit_cond_jmp;
 	/* IF (dst COND imm) JUMP off */
 	case BPF_JMP | BPF_JEQ | BPF_K:
@@ -698,12 +744,23 @@ emit_cond_jmp:
 	case BPF_JMP | BPF_JSLT | BPF_K:
 	case BPF_JMP | BPF_JSGE | BPF_K:
 	case BPF_JMP | BPF_JSLE | BPF_K:
-		emit_a64_mov_i(1, tmp, imm, ctx);
-		emit(A64_CMP(1, dst, tmp), ctx);
+	case BPF_JMP32 | BPF_JEQ | BPF_K:
+	case BPF_JMP32 | BPF_JGT | BPF_K:
+	case BPF_JMP32 | BPF_JLT | BPF_K:
+	case BPF_JMP32 | BPF_JGE | BPF_K:
+	case BPF_JMP32 | BPF_JLE | BPF_K:
+	case BPF_JMP32 | BPF_JNE | BPF_K:
+	case BPF_JMP32 | BPF_JSGT | BPF_K:
+	case BPF_JMP32 | BPF_JSLT | BPF_K:
+	case BPF_JMP32 | BPF_JSGE | BPF_K:
+	case BPF_JMP32 | BPF_JSLE | BPF_K:
+		emit_a64_mov_i(is64, tmp, imm, ctx);
+		emit(A64_CMP(is64, dst, tmp), ctx);
 		goto emit_cond_jmp;
 	case BPF_JMP | BPF_JSET | BPF_K:
-		emit_a64_mov_i(1, tmp, imm, ctx);
-		emit(A64_TST(1, dst, tmp), ctx);
+	case BPF_JMP32 | BPF_JSET | BPF_K:
+		emit_a64_mov_i(is64, tmp, imm, ctx);
+		emit(A64_TST(is64, dst, tmp), ctx);
 		goto emit_cond_jmp;
 	/* function call */
 	case BPF_JMP | BPF_CALL:
@@ -752,22 +809,43 @@ emit_cond_jmp:
 	case BPF_LDX | BPF_MEM | BPF_H:
 	case BPF_LDX | BPF_MEM | BPF_B:
 	case BPF_LDX | BPF_MEM | BPF_DW:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_W:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_H:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_B:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_DW:
+	{
+		const bool probe = BPF_MODE(code) == BPF_PROBE_MEM;
+		u8 base = src, index = tmp;
+
 		emit_a64_mov_i(1, tmp, off, ctx);
+		if (probe) {
+			/* Only canonical kernel addresses may reach the load. */
+			emit(A64_ADD(1, tmp, src, tmp), ctx);
+			emit(A64_MOVZ(1, dst, 0, 0), ctx);
+			emit(A64_ASR(1, tmp2, tmp, VA_BITS), ctx);
+			emit(A64_ADD_I(1, tmp2, tmp2, 1), ctx);
+			emit(A64_CBNZ(1, tmp2, 2), ctx);
+			base = tmp;
+			index = A64_ZR;
+		}
 		switch (BPF_SIZE(code)) {
 		case BPF_W:
-			emit(A64_LDR32(dst, src, tmp), ctx);
+			emit(A64_LDR32(dst, base, index), ctx);
 			break;
 		case BPF_H:
-			emit(A64_LDRH(dst, src, tmp), ctx);
+			emit(A64_LDRH(dst, base, index), ctx);
 			break;
 		case BPF_B:
-			emit(A64_LDRB(dst, src, tmp), ctx);
+			emit(A64_LDRB(dst, base, index), ctx);
 			break;
 		case BPF_DW:
-			emit(A64_LDR64(dst, src, tmp), ctx);
+			emit(A64_LDR64(dst, base, index), ctx);
 			break;
 		}
+		if (probe)
+			return add_probe_entry(ctx);
 		break;
+	}
 
 	/* speculation barrier */
 	case BPF_ST | BPF_NOSPEC:
@@ -937,6 +1015,9 @@ static int validate_code(struct jit_ctx *ctx)
 {
 	int i;
 
+	if (WARN_ON_ONCE(ctx->exentry_idx != ctx->prog->aux->num_exentries))
+		return -EINVAL;
+
 	for (i = 0; i < ctx->idx; i++) {
 		u32 a64_insn = le32_to_cpu(ctx->image[i]);
 
@@ -966,7 +1047,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	bool tmp_blinded = false;
 	bool extra_pass = false;
 	struct jit_ctx ctx;
-	int image_size;
+	u32 image_size, extable_size;
 	u8 *image_ptr;
 
 	if (!prog->jit_requested)
@@ -1027,7 +1108,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 
 	/* Now we know the actual image size. */
 	image_size = sizeof(u32) * ctx.idx;
-	header = bpf_jit_binary_alloc(image_size, &image_ptr,
+	/* At most one entry per instruction, bounded by the program limit. */
+	extable_size = prog->aux->num_exentries * sizeof(*prog->aux->extable);
+	header = bpf_jit_binary_alloc(image_size + extable_size, &image_ptr,
 				      sizeof(u32), jit_fill_hole);
 	if (header == NULL) {
 		prog = orig_prog;
@@ -1037,25 +1120,22 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	/* 2. Now, the actual pass. */
 
 	ctx.image = (__le32 *)image_ptr;
+	if (extable_size)
+		prog->aux->extable = (void *)(image_ptr + image_size);
 skip_init_ctx:
 	ctx.idx = 0;
+	ctx.exentry_idx = 0;
 
 	build_prologue(&ctx);
 
-	if (build_body(&ctx)) {
-		bpf_jit_binary_free(header);
-		prog = orig_prog;
-		goto out_off;
-	}
+	if (build_body(&ctx))
+		goto out_free;
 
 	build_epilogue(&ctx);
 
 	/* 3. Extra pass to validate JITed code. */
-	if (validate_code(&ctx)) {
-		bpf_jit_binary_free(header);
-		prog = orig_prog;
-		goto out_off;
-	}
+	if (ctx.idx * sizeof(u32) != image_size || validate_code(&ctx))
+		goto out_free;
 
 	/* And we're done. */
 	if (bpf_jit_enable > 1)
@@ -1064,14 +1144,6 @@ skip_init_ctx:
 	bpf_flush_icache(header, ctx.image + ctx.idx);
 
 	if (!prog->is_func || extra_pass) {
-		if (extra_pass && ctx.idx != jit_data->ctx.idx) {
-			pr_err_once("multi-func JIT bug %d != %d\n",
-				    ctx.idx, jit_data->ctx.idx);
-			bpf_jit_binary_free(header);
-			prog->bpf_func = NULL;
-			prog->jited = 0;
-			goto out_off;
-		}
 		bpf_jit_binary_lock_ro(header);
 	} else {
 		jit_data->ctx = ctx;
@@ -1082,12 +1154,21 @@ skip_init_ctx:
 	prog->jited = 1;
 	prog->jited_len = image_size;
 
-	if (!prog->is_func || extra_pass) {
+	if (prog->is_func && !extra_pass)
+		goto out;
+	goto out_off;
+
+out_free:
+	bpf_jit_binary_free(header);
+	prog->aux->extable = NULL;
+	prog->bpf_func = NULL;
+	prog->jited = 0;
+	prog->jited_len = 0;
+	prog = orig_prog;
 out_off:
-		kfree(ctx.offset);
-		kfree(jit_data);
-		prog->aux->jit_data = NULL;
-	}
+	kfree(ctx.offset);
+	kfree(jit_data);
+	prog->aux->jit_data = NULL;
 out:
 	if (tmp_blinded)
 		bpf_jit_prog_release_other(prog, prog == orig_prog ?
