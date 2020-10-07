@@ -28,6 +28,9 @@
 #include <linux/of.h>
 #include "governor.h"
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/devfreq.h>
+
 static struct class *devfreq_class;
 
 /*
@@ -306,6 +309,9 @@ int update_devfreq(struct devfreq *devfreq)
 		return err;
 	}
 
+	if (trace_devfreq_frequency_enabled() && freq != cur_freq)
+		trace_devfreq_frequency(devfreq, freq, cur_freq);
+
 	freqs.new = freq;
 	devfreq_notify_transition(devfreq, &freqs, DEVFREQ_POSTCHANGE);
 
@@ -337,6 +343,7 @@ static void devfreq_monitor(struct work_struct *work)
 
 	queue_delayed_work(devfreq_wq, &devfreq->work,
 				msecs_to_jiffies(devfreq->profile->polling_ms));
+	trace_devfreq_monitor(devfreq);
 	mutex_unlock(&devfreq->lock);
 }
 
