@@ -122,6 +122,7 @@ static const struct bpf_iter_seq_info dmabuf_iter_seq_info = {
 static struct bpf_iter_reg bpf_dmabuf_reg_info = {
 	.target			= "dmabuf",
 	.show_fdinfo		= bpf_iter_dmabuf_show_fdinfo,
+	.feature		= BPF_ITER_RESCHED,
 	.ctx_arg_info_size	= 1,
 	.ctx_arg_info		= {
 		{ offsetof(struct bpf_iter__dmabuf, dmabuf),
