@@ -8060,7 +8060,8 @@ static int __perf_event_overflow(struct perf_event *event,
 		perf_event_disable_inatomic(event);
 	}
 
-	READ_ONCE(event->overflow_handler)(event, data, regs);
+	/* Pair with publication of the BPF overflow handler. */
+	smp_load_acquire(&event->overflow_handler)(event, data, regs);
 
 	if (*perf_event_fasync(event) && event->pending_kill) {
 		event->pending_wakeup = 1;
@@ -8800,6 +8801,7 @@ static void bpf_overflow_handler(struct perf_event *event,
 		.data = data,
 		.event = event,
 	};
+	struct bpf_prog *prog;
 	int ret = 0;
 
 	ctx.regs = perf_arch_bpf_user_pt_regs(regs);
@@ -8807,7 +8809,9 @@ static void bpf_overflow_handler(struct perf_event *event,
 	if (unlikely(__this_cpu_inc_return(bpf_prog_active) != 1))
 		goto out;
 	rcu_read_lock();
-	ret = BPF_PROG_RUN(event->prog, &ctx);
+	/* A link can be detached while the perf fd is still active. */
+	prog = smp_load_acquire(&event->prog);
+	ret = prog ? BPF_PROG_RUN(prog, &ctx) : 1;
 	rcu_read_unlock();
 out:
 	__this_cpu_dec(bpf_prog_active);
@@ -8815,7 +8819,7 @@ out:
 	if (!ret)
 		return;
 
-	event->orig_overflow_handler(event, data, regs);
+	READ_ONCE(event->orig_overflow_handler)(event, data, regs);
 }
 
 static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog *prog)
@@ -8847,9 +8851,11 @@ static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog 
 		return -EPROTO;
 	}
 
-	event->prog = prog;
-	event->orig_overflow_handler = READ_ONCE(event->overflow_handler);
-	WRITE_ONCE(event->overflow_handler, bpf_overflow_handler);
+	WRITE_ONCE(event->orig_overflow_handler, READ_ONCE(event->overflow_handler));
+	/* Readers of the program also need the fallback handler. */
+	smp_store_release(&event->prog, prog);
+	/* Pair with the interrupt-side load in __perf_event_overflow(). */
+	smp_store_release(&event->overflow_handler, bpf_overflow_handler);
 	return 0;
 }
 
@@ -8861,7 +8867,8 @@ static void perf_event_free_bpf_handler(struct perf_event *event)
 		return;
 
 	WRITE_ONCE(event->overflow_handler, event->orig_overflow_handler);
-	event->prog = NULL;
+	/* Restore the handler before readers can observe a detached program. */
+	smp_store_release(&event->prog, NULL);
 	bpf_prog_put(prog);
 }
 #else
@@ -8955,6 +8962,38 @@ static void perf_event_free_bpf_prog(struct perf_event *event)
 {
 }
 #endif /* CONFIG_EVENT_TRACING */
+
+#ifdef CONFIG_BPF_SYSCALL
+int perf_event_attach_link(struct perf_event *event, struct bpf_prog *prog)
+{
+	struct perf_event_context *ctx;
+	int ret;
+
+	/* Inherited overflow handlers have independent program references
+	 * that cannot be revoked by detaching the parent's link on 4.14.
+	 */
+	if (prog->type == BPF_PROG_TYPE_PERF_EVENT && event->attr.inherit)
+		return -EOPNOTSUPP;
+
+	ret = security_perf_event_write(event);
+	if (ret)
+		return ret;
+
+	/* Serialize with PERF_EVENT_IOC_SET_BPF on the same event. */
+	ctx = perf_event_ctx_lock(event);
+	ret = perf_event_set_bpf_prog(event, prog);
+	perf_event_ctx_unlock(event, ctx);
+	return ret;
+}
+
+void perf_event_detach_link(struct perf_event *event)
+{
+	struct perf_event_context *ctx = perf_event_ctx_lock(event);
+
+	perf_event_free_bpf_prog(event);
+	perf_event_ctx_unlock(event, ctx);
+}
+#endif
 
 #ifdef CONFIG_HAVE_HW_BREAKPOINT
 void perf_bp_event(struct perf_event *bp, void *data)
