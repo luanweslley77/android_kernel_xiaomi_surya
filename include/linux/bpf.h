@@ -1075,6 +1075,7 @@ struct bpf_run_ctx {};
 struct bpf_cg_run_ctx {
 	struct bpf_run_ctx run_ctx;
 	const struct bpf_prog_array_item *prog_item;
+	int retval;
 };
 
 struct bpf_trace_run_ctx {
@@ -1165,6 +1166,38 @@ BPF_PROG_RUN_ARRAY_CG(struct bpf_prog_array __rcu * const *array_rcu,
 		      const void *ctx, bpf_prog_run_fn run_prog)
 {
 	return __bpf_prog_run_array_cg(array_rcu, ctx, run_prog, false, NULL);
+}
+
+static __always_inline int
+__bpf_prog_run_array_cg_retval(struct bpf_prog_array __rcu * const *array_rcu,
+			       const void *ctx, bpf_prog_run_fn run_prog,
+			       int retval)
+{
+	const struct bpf_prog_array_item *item;
+	const struct bpf_prog *prog;
+	const struct bpf_prog_array *array;
+	struct bpf_run_ctx *old_run_ctx;
+	struct bpf_cg_run_ctx run_ctx;
+
+	run_ctx.retval = retval;
+	migrate_disable();
+	rcu_read_lock();
+	array = rcu_dereference(*array_rcu);
+	item = &array->items[0];
+	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
+	while ((prog = READ_ONCE(item->prog))) {
+		u32 func_ret;
+
+		run_ctx.prog_item = item;
+		func_ret = run_prog(prog, ctx);
+		if (!func_ret && !IS_ERR_VALUE((long)run_ctx.retval))
+			run_ctx.retval = -EPERM;
+		item++;
+	}
+	bpf_reset_run_ctx(old_run_ctx);
+	rcu_read_unlock();
+	migrate_enable();
+	return run_ctx.retval;
 }
 
 static __always_inline u32
