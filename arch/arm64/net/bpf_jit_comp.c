@@ -35,6 +35,7 @@
 #define TMP_REG_2 (MAX_BPF_JIT_REG + 1)
 #define TCALL_CNT (MAX_BPF_JIT_REG + 2)
 #define TMP_REG_3 (MAX_BPF_JIT_REG + 3)
+#define TMP_REG_4 (MAX_BPF_JIT_REG + 4)
 
 /* Map BPF registers to A64 registers */
 static const int bpf2a64[] = {
@@ -57,6 +58,7 @@ static const int bpf2a64[] = {
 	[TMP_REG_1] = A64_R(10),
 	[TMP_REG_2] = A64_R(11),
 	[TMP_REG_3] = A64_R(12),
+	[TMP_REG_4] = A64_R(13),
 	/* tail_call_cnt */
 	[TCALL_CNT] = A64_R(26),
 	/* temporary register for blinding constants */
@@ -323,6 +325,136 @@ static void build_epilogue(struct jit_ctx *ctx)
 	emit(A64_RET(A64_LR), ctx);
 }
 
+static int emit_lse_atomic(const struct bpf_insn *insn,
+			   struct jit_ctx *ctx)
+{
+	const u8 dst = bpf2a64[insn->dst_reg];
+	const u8 src = bpf2a64[insn->src_reg];
+	const u8 tmp = bpf2a64[TMP_REG_1];
+	const u8 tmp2 = bpf2a64[TMP_REG_2];
+	const s16 off = insn->off;
+	const bool isdw = BPF_SIZE(insn->code) == BPF_DW;
+	u8 reg;
+
+	if (!off) {
+		reg = dst;
+	} else {
+		emit_a64_mov_i(1, tmp, off, ctx);
+		emit(A64_ADD(1, tmp, tmp, dst), ctx);
+		reg = tmp;
+	}
+
+	switch (insn->imm) {
+	/* lock *(u32/u64 *)(dst_reg + off) <op>= src_reg */
+	case BPF_ADD:
+		emit(A64_STADD(isdw, reg, src), ctx);
+		break;
+	case BPF_AND:
+		emit(A64_MVN(isdw, tmp2, src), ctx);
+		emit(A64_STCLR(isdw, reg, tmp2), ctx);
+		break;
+	case BPF_OR:
+		emit(A64_STSET(isdw, reg, src), ctx);
+		break;
+	case BPF_XOR:
+		emit(A64_STEOR(isdw, reg, src), ctx);
+		break;
+	/* src_reg = atomic_fetch_<op>(dst_reg + off, src_reg) */
+	case BPF_ADD | BPF_FETCH:
+		emit(A64_LDADDAL(isdw, src, reg, src), ctx);
+		break;
+	case BPF_AND | BPF_FETCH:
+		emit(A64_MVN(isdw, tmp2, src), ctx);
+		emit(A64_LDCLRAL(isdw, src, reg, tmp2), ctx);
+		break;
+	case BPF_OR | BPF_FETCH:
+		emit(A64_LDSETAL(isdw, src, reg, src), ctx);
+		break;
+	case BPF_XOR | BPF_FETCH:
+		emit(A64_LDEORAL(isdw, src, reg, src), ctx);
+		break;
+	/* src_reg = atomic_xchg(dst_reg + off, src_reg) */
+	case BPF_XCHG:
+		emit(A64_SWPAL(isdw, src, reg, src), ctx);
+		break;
+	/* r0 = atomic_cmpxchg(dst_reg + off, r0, src_reg) */
+	case BPF_CMPXCHG:
+		emit(A64_CASAL(isdw, src, reg, bpf2a64[BPF_REG_0]), ctx);
+		break;
+	default:
+		pr_err_once("unknown atomic op code %02x\n", insn->imm);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
+{
+	const u8 dst = bpf2a64[insn->dst_reg];
+	const u8 src = bpf2a64[insn->src_reg];
+	const u8 tmp = bpf2a64[TMP_REG_1];
+	const u8 old = bpf2a64[TMP_REG_2];
+	const u8 val = bpf2a64[TMP_REG_3];
+	const u8 status = bpf2a64[TMP_REG_4];
+	const bool isdw = BPF_SIZE(insn->code) == BPF_DW;
+	const bool fetch = insn->imm & BPF_FETCH;
+	u8 addr = dst, result = src, store = val;
+	int retry;
+
+	if (insn->off) {
+		emit_a64_mov_i(1, tmp, insn->off, ctx);
+		emit(A64_ADD(1, tmp, tmp, dst), ctx);
+		addr = tmp;
+	}
+
+	/* Keep the original operands intact across exclusive-store retries,
+	 * including when the result aliases the address or input register.
+	 */
+	retry = ctx->idx;
+	emit(A64_LDXR(isdw, old, addr), ctx);
+	switch (insn->imm) {
+	case BPF_ADD:
+	case BPF_ADD | BPF_FETCH:
+		emit(A64_ADD(isdw, val, old, src), ctx);
+		break;
+	case BPF_AND:
+	case BPF_AND | BPF_FETCH:
+		emit(A64_AND(isdw, val, old, src), ctx);
+		break;
+	case BPF_OR:
+	case BPF_OR | BPF_FETCH:
+		emit(A64_ORR(isdw, val, old, src), ctx);
+		break;
+	case BPF_XOR:
+	case BPF_XOR | BPF_FETCH:
+		emit(A64_EOR(isdw, val, old, src), ctx);
+		break;
+	case BPF_XCHG:
+		store = src;
+		break;
+	case BPF_CMPXCHG:
+		store = src;
+		result = bpf2a64[BPF_REG_0];
+		emit(A64_EOR(isdw, val, old, result), ctx);
+		/* On mismatch, skip the store, retry and barrier. */
+		emit(A64_CBNZ(isdw, val, 4), ctx);
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (fetch)
+		emit(A64_STLXR(isdw, store, addr, status), ctx);
+	else
+		emit(A64_STXR(isdw, store, addr, status), ctx);
+	emit(A64_CBNZ(0, status, retry - (int)ctx->idx), ctx);
+	if (fetch) {
+		emit(A64_DMB_ISH, ctx);
+		emit(A64_MOV(isdw, result, old), ctx);
+	}
+	return 0;
+}
+
 /* JITs an eBPF instruction.
  * Returns:
  * 0  - successfully JITed an 8-byte eBPF instruction.
@@ -336,13 +468,11 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	const u8 src = bpf2a64[insn->src_reg];
 	const u8 tmp = bpf2a64[TMP_REG_1];
 	const u8 tmp2 = bpf2a64[TMP_REG_2];
-	const u8 tmp3 = bpf2a64[TMP_REG_3];
 	const s16 off = insn->off;
 	const s32 imm = insn->imm;
 	const int i = insn - ctx->prog->insnsi;
 	const bool is64 = BPF_CLASS(code) == BPF_ALU64;
-	const bool isdw = BPF_SIZE(code) == BPF_DW;
-	u8 jmp_cond, reg;
+	u8 jmp_cond;
 	s32 jmp_offset;
 
 #define check_imm(bits, imm) do {				\
@@ -735,26 +865,15 @@ emit_cond_jmp:
 		}
 		break;
 
-	/* STX XADD: lock *(u32 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_W:
-	/* STX XADD: lock *(u64 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_DW:
-		if (!off) {
-			reg = dst;
-		} else {
-			emit_a64_mov_i(1, tmp, off, ctx);
-			emit(A64_ADD(1, tmp, tmp, dst), ctx);
-			reg = tmp;
-		}
-		if (cpus_have_cap(ARM64_HAS_LSE_ATOMICS)) {
-			emit(A64_STADD(isdw, reg, src), ctx);
-		} else {
-			emit(A64_LDXR(isdw, tmp2, reg), ctx);
-			emit(A64_ADD(isdw, tmp2, tmp2, src), ctx);
-			emit(A64_STXR(isdw, tmp2, reg, tmp3), ctx);
-			jmp_offset = -3;
-			check_imm19(jmp_offset);
-			emit(A64_CBNZ(0, tmp3, jmp_offset), ctx);
+	/* STX ATOMIC: lock *(u32/u64 *)(dst + off) <op>= src */
+	case BPF_STX | BPF_ATOMIC | BPF_W:
+	case BPF_STX | BPF_ATOMIC | BPF_DW:
+		if (IS_ENABLED(CONFIG_ARM64_LSE_ATOMICS) &&
+		    cpus_have_cap(ARM64_HAS_LSE_ATOMICS)) {
+			if (emit_lse_atomic(insn, ctx))
+				return -EINVAL;
+		} else if (emit_ll_sc_atomic(insn, ctx)) {
+			return -EINVAL;
 		}
 		break;
 
@@ -1016,6 +1135,11 @@ out:
 		bpf_jit_prog_release_other(prog, prog == orig_prog ?
 					   tmp : orig_prog);
 	return prog;
+}
+
+bool bpf_jit_supports_atomic_ops(void)
+{
+	return true;
 }
 
 void *bpf_jit_alloc_exec(unsigned long size)
