@@ -6,6 +6,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/errno.h>
+#include <trace/events/lock.h>
 
 int __percpu_init_rwsem(struct percpu_rw_semaphore *sem,
 			const char *name, struct lock_class_key *rwsem_key)
@@ -73,6 +74,8 @@ int __percpu_down_read(struct percpu_rw_semaphore *sem, int try)
 	if (try)
 		return 0;
 
+	trace_contention_begin(sem, LCB_F_PERCPU | LCB_F_READ);
+
 	/*
 	 * We either call schedule() in the wait, or we'll fall through
 	 * and reschedule on the preempt_enable() in percpu_down_read().
@@ -87,6 +90,7 @@ int __percpu_down_read(struct percpu_rw_semaphore *sem, int try)
 	__up_read(&sem->rw_sem);
 
 	preempt_disable();
+	trace_contention_end(sem, 0);
 	return 1;
 }
 EXPORT_SYMBOL_GPL(__percpu_down_read);
@@ -139,6 +143,8 @@ static bool readers_active_check(struct percpu_rw_semaphore *sem)
 
 void percpu_down_write(struct percpu_rw_semaphore *sem)
 {
+	trace_contention_begin(sem, LCB_F_PERCPU | LCB_F_WRITE);
+
 	/* Notify readers to take the slow path. */
 	rcu_sync_enter(&sem->rss);
 
@@ -160,6 +166,7 @@ void percpu_down_write(struct percpu_rw_semaphore *sem)
 
 	/* Wait for all now active readers to complete. */
 	rcuwait_wait_event(&sem->writer, readers_active_check(sem));
+	trace_contention_end(sem, 0);
 }
 EXPORT_SYMBOL_GPL(percpu_down_write);
 

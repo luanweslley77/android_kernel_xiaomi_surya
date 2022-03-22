@@ -29,6 +29,7 @@
 #include <linux/hardirq.h>
 #include <linux/mutex.h>
 #include <linux/prefetch.h>
+#include <trace/events/lock.h>
 #include <asm/byteorder.h>
 #include <asm/qspinlock.h>
 
@@ -379,6 +380,8 @@ queue:
 	idx = node->count++;
 	tail = encode_tail(smp_processor_id(), idx);
 
+	trace_contention_begin(lock, LCB_F_SPIN);
+
 	node += idx;
 
 	/*
@@ -505,6 +508,7 @@ locked:
 	pv_kick_node(lock, next);
 
 release:
+	trace_contention_end(lock, 0);
 	/*
 	 * release the node
 	 */

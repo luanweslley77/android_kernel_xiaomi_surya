@@ -18,6 +18,7 @@
 #include <linux/sched/wake_q.h>
 #include <linux/sched/debug.h>
 #include <linux/timer.h>
+#include <trace/events/lock.h>
 
 #include "rtmutex_common.h"
 
@@ -1258,6 +1259,8 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 
 	set_current_state(state);
 
+	trace_contention_begin(lock, LCB_F_RT);
+
 	/* Setup the timer, when timeout != NULL */
 	if (unlikely(timeout))
 		hrtimer_start_expires(&timeout->timer, HRTIMER_MODE_ABS);
@@ -1279,6 +1282,8 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 	 * unconditionally. We might have to fix that up.
 	 */
 	fixup_rt_mutex_waiters(lock);
+
+	trace_contention_end(lock, ret);
 
 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
 
