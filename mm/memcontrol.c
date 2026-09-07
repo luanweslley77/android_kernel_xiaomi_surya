@@ -5653,13 +5653,18 @@ static unsigned long effective_protection(unsigned long usage,
 	if (parent_effective > siblings_protected &&
 	    parent_usage > siblings_protected &&
 	    usage > protected) {
-		unsigned long unclaimed;
+		unsigned long unclaimed, parent_unprotected, unprotected;
 
 		unclaimed = parent_effective - siblings_protected;
-		unclaimed *= usage - protected;
-		unclaimed /= parent_usage - siblings_protected;
+		parent_unprotected = parent_usage - siblings_protected;
 
-		ep += unclaimed;
+		/*
+		 * A child charge may be visible before the parent's. Keep
+		 * its share within the budget and split the division so
+		 * that a "max" setting is not multiplied by a page count.
+		 */
+		unprotected = min(usage - protected, parent_unprotected);
+		ep += mult_frac(unclaimed, unprotected, parent_unprotected);
 	}
 
 	return ep;
