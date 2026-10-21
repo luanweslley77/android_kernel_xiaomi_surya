@@ -5689,8 +5689,8 @@ enum mem_cgroup_protection mem_cgroup_protected(struct mem_cgroup *root,
 		return MEMCG_PROT_NONE;
 
 	if (parent == root) {
-		memcg->memory.emin = READ_ONCE(memcg->memory.min);
-		memcg->memory.elow = READ_ONCE(memcg->memory.low);
+		WRITE_ONCE(memcg->memory.emin, READ_ONCE(memcg->memory.min));
+		WRITE_ONCE(memcg->memory.elow, READ_ONCE(memcg->memory.low));
 		goto out;
 	}
 
@@ -5707,9 +5707,9 @@ enum mem_cgroup_protection mem_cgroup_protected(struct mem_cgroup *root,
 			atomic_long_read(&parent->memory.children_low_usage)));
 
 out:
-	if (usage <= memcg->memory.emin)
+	if (usage <= READ_ONCE(memcg->memory.emin))
 		return MEMCG_PROT_MIN;
-	else if (usage <= memcg->memory.elow)
+	else if (usage <= READ_ONCE(memcg->memory.elow))
 		return MEMCG_PROT_LOW;
 	else
 		return MEMCG_PROT_NONE;
