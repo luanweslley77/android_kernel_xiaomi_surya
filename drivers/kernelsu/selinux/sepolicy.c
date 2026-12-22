@@ -104,7 +104,8 @@ static bool add_typeattribute(struct policydb *db, const char *type,
 // https://elixir.bootlin.com/linux/v5.9-rc1/source/security/selinux/ss/symtab.h
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
 #define symtab_search(s, name) hashtab_search((s)->table, name)
-#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
+#define symtab_insert(s, name, datum) \
+	hashtab_insert_gfp((s)->table, name, datum, GFP_ATOMIC)
 #endif
 
 #define avtab_for_each(avtab, cur)                                             \
@@ -114,54 +115,34 @@ static struct avtab_node *get_avtab_node(struct policydb *db,
                                          struct avtab_key *key,
                                          struct avtab_extended_perms *xperms)
 {
-    struct avtab_node *node;
+	struct avtab_datum datum = {};
+	struct avtab_node *node;
+	size_t size = sizeof(*key);
 
-    /* AVTAB_XPERMS entries are not necessarily unique */
-    if (key->specified & AVTAB_XPERMS) {
-        bool match = false;
-        node = avtab_search_node(&db->te_avtab, key);
-        while (node) {
-            if ((node->datum.u.xperms->specified == xperms->specified) &&
-                (node->datum.u.xperms->driver == xperms->driver)) {
-                match = true;
-                break;
-            }
-            node = avtab_search_node_next(node, key->specified);
-        }
-        if (!match)
-            node = NULL;
-    } else {
-        node = avtab_search_node(&db->te_avtab, key);
-    }
+	node = avtab_search_node(&db->te_avtab, key);
+	if (key->specified & AVTAB_XPERMS) {
+		/* Extended permissions can share a key across drivers. */
+		while (node) {
+			if (node->datum.u.xperms->specified == xperms->specified &&
+			    node->datum.u.xperms->driver == xperms->driver)
+				return node;
+			node = avtab_search_node_next(node, key->specified);
+		}
+		datum.u.xperms = xperms;
+		size += sizeof(xperms->specified) + sizeof(xperms->driver) +
+			sizeof(xperms->perms.p);
+	} else {
+		if (node)
+			return node;
+		/* AUDITDENY clears bits; other access vectors set bits. */
+		datum.u.data = key->specified == AVTAB_AUDITDENY ? ~0U : 0U;
+		size += sizeof(datum.u.data);
+	}
 
-    if (!node) {
-        struct avtab_datum avdatum = {};
-        /*
-     * AUDITDENY, aka DONTAUDIT, are &= assigned, versus |= for
-     * others. Initialize the data accordingly.
-     */
-        if (key->specified & AVTAB_XPERMS) {
-            avdatum.u.xperms = xperms;
-        } else {
-            avdatum.u.data = key->specified == AVTAB_AUDITDENY ? ~0U : 0U;
-        }
-        /* this is used to get the node - insertion is actually unique */
-        node = avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
-        if (!node)
-            return NULL;
-
-        // extra size: add_type() can grow policy without updating db->len
-        int grow_size = sizeof(struct avtab_key);
-        grow_size += sizeof(struct avtab_datum);
-        if (key->specified & AVTAB_XPERMS) {
-            grow_size += sizeof(avdatum.u.xperms->specified) +
-                         sizeof(avdatum.u.xperms->driver) +
-                         sizeof(avdatum.u.xperms->perms.p);
-        }
-        db->len += grow_size;
-    }
-
-    return node;
+	node = avtab_insert_nonunique_gfp(&db->te_avtab, key, &datum, GFP_ATOMIC);
+	if (node)
+		db->len += size;
+	return node;
 }
 
 static bool is_redundant_avtab_node(struct avtab_node *node)
@@ -177,70 +158,15 @@ static bool is_redundant_avtab_node(struct avtab_node *node)
 
 static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 {
-    int i;
-    int ret;
-    // https://github.com/torvalds/linux/blob/v6.1/security/selinux/ss/avtab.c#L619
-    int shrink_size = sizeof(node->key.source_type) +
-                      sizeof(node->key.target_type) +
-                      sizeof(node->key.target_class) +
-                      sizeof(node->key.specified);
-    struct avtab removed = {};
-    struct avtab_node *n;
-    struct avtab_node *prev;
+	size_t size = sizeof(node->key) + sizeof(node->datum.u.data);
 
-    ret = avtab_alloc(&removed, 1);
-    if (ret < 0)
-        return false;
-
-    for (i = 0; i < db->te_avtab.nslot; i++) {
-        prev = NULL;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
-        for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
-#else
-        for (n = flex_array_get_ptr(db->te_avtab.htable, i); n;
-             prev = n, n = n->next) {
-#endif
-            if (n != node)
-                continue;
-
-            if (prev)
-                prev->next = n->next;
-            else {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
-                db->te_avtab.htable[i] = n->next;
-#else
-                flex_array_put_ptr(db->te_avtab.htable, i, n->next,
-                                   GFP_ATOMIC);
-#endif
-            }
-
-            if (db->te_avtab.nel > 0)
-                db->te_avtab.nel--;
-
-            if (n->key.specified & AVTAB_XPERMS)
-                // specified and driver are u8, perms.p holds 8 u32s
-                shrink_size += sizeof(n->datum.u.xperms->specified) +
-                               sizeof(n->datum.u.xperms->driver) +
-                               sizeof(n->datum.u.xperms->perms.p);
-            else
-                // data is u32
-                shrink_size += sizeof(n->datum.u.data);
-            n->next = NULL;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
-            removed.htable[0] = n;
-#else
-            flex_array_put_ptr(removed.htable, 0, n, GFP_ATOMIC | __GFP_ZERO);
-#endif
-            removed.nel = 1;
-            avtab_destroy(&removed);
-            if (db->len >= shrink_size)
-                db->len -= shrink_size;
-            return true;
-        }
-    }
-
-    avtab_destroy(&removed);
-    return false;
+	/* Only ordinary access vectors can become redundant in add_rule_raw. */
+	if (!(node->key.specified & AVTAB_AV) ||
+	    !avtab_remove_node(&db->te_avtab, node))
+		return false;
+	if (db->len >= size)
+		db->len -= size;
+	return true;
 }
 
 static bool add_rule(struct policydb *db, const char *s, const char *t,
@@ -729,7 +655,7 @@ out:
             goto free_key_pre57;
         }
         trans->otype = def->value;
-        if (hashtab_insert(db->filename_trans, new_key, trans)) {
+        if (hashtab_insert_gfp(db->filename_trans, new_key, trans, GFP_ATOMIC)) {
             pr_err("add_filename_trans: hashtab_insert failed\n");
             goto free_name_pre57;
         }
