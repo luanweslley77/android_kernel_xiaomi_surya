@@ -109,6 +109,11 @@ int avtab_write(struct policydb *p, struct avtab *a, void *fp);
 
 struct avtab_node *avtab_insert_nonunique(struct avtab *h, struct avtab_key *key,
 					  struct avtab_datum *datum);
+struct avtab_node *avtab_insert_nonunique_gfp(struct avtab *h,
+					     struct avtab_key *key,
+					     struct avtab_datum *datum,
+					     gfp_t flags);
+bool avtab_remove_node(struct avtab *h, struct avtab_node *node);
 
 struct avtab_node *avtab_search_node(struct avtab *h, struct avtab_key *key);
 
