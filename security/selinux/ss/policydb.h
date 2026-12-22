@@ -340,7 +340,7 @@ extern int policydb_write(struct policydb *p, void *fp);
 #define POLICYDB_STRING "SE Linux"
 
 struct policy_file {
-	char *data;
+	char *data;	/* NULL on output counts bytes without copying them */
 	size_t len;
 };
 
@@ -366,8 +366,10 @@ static inline int put_entry(const void *buf, size_t bytes, int num, struct polic
 
 	if (len > fp->len)
 		return -EINVAL;
-	memcpy(fp->data, buf, len);
-	fp->data += len;
+	if (fp->data) {
+		memcpy(fp->data, buf, len);
+		fp->data += len;
+	}
 	fp->len -= len;
 
 	return 0;
