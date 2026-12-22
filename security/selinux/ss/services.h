@@ -26,6 +26,8 @@ struct selinux_map {
 struct selinux_ss {
 	struct sidtab *sidtab;
 	struct policydb policydb;
+	/* Serialize policy writers, including work outside policy_rwlock. */
+	struct mutex policy_mutex;
 	rwlock_t policy_rwlock;
 	u32 latest_granting;
 	struct selinux_map map;

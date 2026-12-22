@@ -83,6 +83,7 @@ static struct selinux_ss selinux_ss;
 
 void selinux_ss_init(struct selinux_ss **ss)
 {
+	mutex_init(&selinux_ss.policy_mutex);
 	rwlock_init(&selinux_ss.policy_rwlock);
 	mutex_init(&selinux_ss.status_lock);
 	*ss = &selinux_ss;
@@ -2144,6 +2145,8 @@ int security_load_policy(struct selinux_state *state, void *data, size_t len)
 	int rc = 0;
 	struct policy_file file = { data, len }, *fp = &file;
 
+	/* SID conversion and the old policy snapshot must see the same tables. */
+	mutex_lock(&state->ss->policy_mutex);
 	oldpolicydb = kzalloc(2 * sizeof(*oldpolicydb), GFP_KERNEL);
 	if (!oldpolicydb) {
 		rc = -ENOMEM;
@@ -2285,6 +2288,7 @@ err:
 
 out:
 	kfree(oldpolicydb);
+	mutex_unlock(&state->ss->policy_mutex);
 	return rc;
 }
 
@@ -2907,6 +2911,7 @@ int security_set_bools(struct selinux_state *state, int len, int *values)
 	int lenp, seqno = 0;
 	struct cond_node *cur;
 
+	mutex_lock(&state->ss->policy_mutex);
 	write_lock_irq(&state->ss->policy_rwlock);
 
 	policydb = &state->ss->policydb;
@@ -2949,6 +2954,7 @@ out:
 		selinux_status_update_policyload(state, seqno);
 		selinux_xfrm_notify_policyload();
 	}
+	mutex_unlock(&state->ss->policy_mutex);
 	return rc;
 }
 
@@ -3742,11 +3748,15 @@ int security_read_policy(struct selinux_state *state,
 	if (!selinux_initialized(state))
 		return -EINVAL;
 
+	/* Keep the size and the serialized policy in the same generation. */
+	mutex_lock(&state->ss->policy_mutex);
 	*len = security_policydb_len(state);
 
 	*data = vmalloc_user(*len);
-	if (!*data)
-		return -ENOMEM;
+	if (!*data) {
+		rc = -ENOMEM;
+		goto out;
+	}
 
 	fp.data = *data;
 	fp.len = *len;
@@ -3755,10 +3765,9 @@ int security_read_policy(struct selinux_state *state,
 	rc = policydb_write(policydb, &fp);
 	read_unlock(&state->ss->policy_rwlock);
 
-	if (rc)
-		return rc;
-
-	*len = (unsigned long)fp.data - (unsigned long)*data;
-	return 0;
-
+	if (!rc)
+		*len = (unsigned long)fp.data - (unsigned long)*data;
+out:
+	mutex_unlock(&state->ss->policy_mutex);
+	return rc;
 }
