@@ -30,7 +30,11 @@
 
 #define ALL NULL
 
+#if defined(KSU_COMPAT_USE_SELINUX_STATE) && !defined(SELINUX_POLICY_INSTEAD_SELINUX_SS)
+#define ksu_rules (selinux_state.ss->policy_mutex)
+#else
 static DEFINE_MUTEX(ksu_rules);
+#endif
 
 static struct policydb *get_policydb(void)
 {
@@ -56,16 +60,8 @@ extern int avc_ss_reset(u32 seqno);
 extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #endif
 // reset avc cache table, otherwise the new rules will not take effect if already denied
-static void reset_avc_cache()
+static void reset_avc_cache(u32 seqno)
 {
-	#if defined(KSU_COMPAT_USE_SELINUX_STATE)
-	u32 seqno = selinux_state.ss ? ++selinux_state.ss->latest_granting : 1;
-	#else
-	/* 4.9: no selinux_state; use a monotonic local seqno for AVC/policyload notifications */
-	static u32 ksu_avc_seqno = 1;
-	u32 seqno = ++ksu_avc_seqno;
-	#endif
-
 #if ((!defined(KSU_COMPAT_USE_SELINUX_STATE)) || \
 	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
     avc_ss_reset(seqno);
@@ -91,11 +87,41 @@ static inline rwlock_t *ksu_get_policy_rwlock(void) { extern rwlock_t policy_rwl
 static inline rwlock_t *ksu_get_policy_rwlock(void) { return NULL; }
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0) || defined(KSU_COMPAT_HAS_BACKPORTED_CPUS_PTR)
-static inline const cpumask_t *ksu_get_current_cpumask_t() { return current->cpus_ptr; }
+static void finish_policy_update(struct policydb *db, rwlock_t *lock)
+{
+	struct policy_file fp = { .len = SIZE_MAX };
+	unsigned long flags = 0;
+	u32 seqno = 1;
+	int rc;
+
+	/*
+	 * policy_mutex excludes reloads and boolean updates throughout this
+	 * pass. Readers can continue while we count the serialized bytes.
+	 */
+	lockdep_assert_held(&ksu_rules);
+	rc = policydb_write(db, &fp);
+	if (rc)
+		pr_warn("sepolicy: failed to measure policy size: %d\n", rc);
+
+	if (lock)
+		write_lock_irqsave(lock, flags);
+	if (!rc)
+		db->len = SIZE_MAX - fp.len;
+#ifdef KSU_COMPAT_USE_SELINUX_STATE
+	seqno = ++selinux_state.ss->latest_granting;
 #else
-static inline cpumask_t *ksu_get_current_cpumask_t() { return &current->cpus_allowed; }
+	/* No selinux_state: still notify AVC/policyload with a monotonic value. */
+	{
+		static u32 ksu_avc_seqno = 1;
+
+		seqno = ++ksu_avc_seqno;
+	}
 #endif
+	if (lock)
+		write_unlock_irqrestore(lock, flags);
+
+	reset_avc_cache(seqno);
+}
 
 #endif // #ifndef SELINUX_POLICY_INSTEAD_SELINUX_SS
 
@@ -234,11 +260,12 @@ void apply_kernelsu_rules()
 
 	apply_kernelsu_rules_fn((void *)db);
 
+	pol->latest_granting++;
 	rcu_assign_pointer(selinux_state.policy, pol);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 
-	reset_avc_cache();
+	reset_avc_cache(pol->latest_granting);
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 	mutex_unlock(&ksu_rules);
@@ -262,21 +289,13 @@ out_unlock:
 	apply_kernelsu_rules_fn((void *)db);
 
 	write_unlock(lock);
-	/*
-	 * ksu_policydb_fixup_len() takes a GFP_KERNEL kvmalloc(), so it must run
-	 * with the write lock released: sleeping while the write side is held is
-	 * exactly what deadlocks readers in security_compute_av().
-	 */
-	ksu_policydb_fixup_len(db, "apply_kernelsu_rules");
 	goto out_reset_avc;
 
 do_stop_machine:
 	stop_machine(apply_kernelsu_rules_fn, (void *)db, NULL);
-	ksu_policydb_fixup_len(db, "apply_kernelsu_rules");
 
 out_reset_avc:
-	smp_mb();
-	reset_avc_cache();
+	finish_policy_update(db, lock);
 	mutex_unlock(&ksu_rules);
 #endif
 }
@@ -640,11 +659,12 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		cmd_index++;
 	}
 
+	pol->latest_granting++;
 	rcu_assign_pointer(selinux_state.policy, pol);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 
-	reset_avc_cache();
+	reset_avc_cache(pol->latest_granting);
 	ret = success_cmd_count;
 	goto out_unlock;
 
@@ -652,9 +672,8 @@ out_drop_new_policy:
 	ksu_destroy_sepolicy(pol);
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
-out_free:
-	kvfree(payload);
 	mutex_unlock(&ksu_rules);
+	kvfree(payload);
 
 	return ret;
 }
@@ -774,32 +793,21 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ret = handle_sepolicy_fn((void *)&ctx);
 
 	write_unlock(lock);
-	/* See apply_kernelsu_rules(): fixup_len may sleep, keep it unlocked. */
-	ksu_policydb_fixup_len(get_policydb(), "handle_sepolicy");
 	goto out_done;
 
 do_stop_machine:
 	ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
-	ksu_policydb_fixup_len(get_policydb(), "handle_sepolicy");
 
 out_done:
-	smp_mb();
 	/*
 	 * Always flush. The legacy path applies rules in place with no
 	 * rollback, so a partially failed batch still mutated the policydb and
 	 * a stale AVC cache would keep serving the pre-batch decisions.
 	 */
-	reset_avc_cache();
-
-	if (ret)
-		goto out_free;
-
-	ret = success_cmd_count;
-
-out_free:
-	kvfree(payload);
+	finish_policy_update(get_policydb(), lock);
 	mutex_unlock(&ksu_rules);
+	kvfree(payload);
 
-	return ret;
+	return ret ? ret : success_cmd_count;
 }
 #endif // SELINUX_POLICY_INSTEAD_SELINUX_SS
