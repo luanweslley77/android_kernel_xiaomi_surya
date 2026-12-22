@@ -626,49 +626,51 @@ out:
     return false;
 #else // < 5.7.0, has no filename_trans_key, but struct filename_trans
 
-    struct filename_trans key;
-    struct filename_trans *new_key = NULL;
-    key.stype = src->value;
-    key.ttype = tgt->value;
-    key.tclass = cls->value;
-    key.name = (char *)o;
+	struct filename_trans key = {
+		.stype = src->value,
+		.ttype = tgt->value,
+		.tclass = cls->value,
+		.name = o,
+	};
+	struct filename_trans *new_key;
+	struct filename_trans_datum *trans;
+	struct ebitmap *targets = &db->filename_trans_ttypes;
+	bool indexed;
 
-    struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
+	/* filename_compute_type() checks the parent type ID directly. */
+	trans = hashtab_search(db->filename_trans, &key);
+	if (trans) {
+		if (ebitmap_set_bit(targets, key.ttype, 1))
+			return false;
+		trans->otype = def->value;
+		return true;
+	}
 
-    if (trans == NULL) {
-        trans = (struct filename_trans_datum *)kcalloc(1, sizeof(*trans),
-                                                       GFP_ATOMIC);
-        if (!trans) {
-            pr_err("add_filename_trans: Failed to alloc datum\n");
-            return false;
-        }
-        new_key = (struct filename_trans *)kzalloc(sizeof(*new_key), GFP_ATOMIC);
-        if (!new_key) {
-            pr_err("add_filename_trans: Failed to alloc new_key\n");
-            goto free_trans_pre57;
-        }
-        *new_key = key;
-        new_key->name = kstrdup(key.name, GFP_ATOMIC);
-        if (!new_key->name) {
-            pr_err("add_filename_trans: Failed to alloc name\n");
-            goto free_key_pre57;
-        }
-        trans->otype = def->value;
-        if (hashtab_insert_gfp(db->filename_trans, new_key, trans, GFP_ATOMIC)) {
-            pr_err("add_filename_trans: hashtab_insert failed\n");
-            goto free_name_pre57;
-        }
-    }
+	trans = kzalloc(sizeof(*trans), KSU_SEPOL_GFP);
+	if (!trans)
+		return false;
+	trans->otype = def->value;
+	new_key = kmemdup(&key, sizeof(key), KSU_SEPOL_GFP);
+	if (!new_key)
+		goto free_trans;
+	new_key->name = kstrdup(key.name, KSU_SEPOL_GFP);
+	if (!new_key->name)
+		goto free_key;
 
-    return ebitmap_set_bit(&db->filename_trans_ttypes, src->value - 1, 1) == 0;
-
-free_name_pre57:
-    kfree(new_key->name);
-free_key_pre57:
-    kfree(new_key);
-free_trans_pre57:
-    kfree(trans);
-    return false;
+	indexed = ebitmap_get_bit(targets, key.ttype);
+	if (!indexed && ebitmap_set_bit(targets, key.ttype, 1))
+		goto free_name;
+	if (!hashtab_insert_gfp(db->filename_trans, new_key, trans, KSU_SEPOL_GFP))
+		return true;
+	if (!indexed)
+		ebitmap_set_bit(targets, key.ttype, 0);
+free_name:
+	kfree(new_key->name);
+free_key:
+	kfree(new_key);
+free_trans:
+	kfree(trans);
+	return false;
 #endif
 }
 
