@@ -687,32 +687,126 @@ static bool add_genfscon(struct policydb *db, const char *fs_name,
 	ksu_compat_kvrealloc(p, old_size, new_size, KSU_SEPOL_GFP)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0) && !defined(CONFIG_IS_HW_HISI)
+/* Copy the slots only. Existing bitmaps and strings stay owned by the policy. */
+static struct flex_array *grow_type_array(struct flex_array *old, u32 count)
+{
+	const gfp_t flags = GFP_ATOMIC | __GFP_ZERO;
+	struct flex_array *new;
+	u32 i;
+
+	new = flex_array_alloc(old->element_size, count, flags);
+	if (!new)
+		return NULL;
+	if (flex_array_prealloc(new, 0, count, flags))
+		goto fail;
+
+	for (i = 0; i < count - 1; i++) {
+		void *slot = flex_array_get(old, i);
+
+		if (!slot || flex_array_put(new, i, slot, flags))
+			goto fail;
+	}
+	return new;
+fail:
+	flex_array_free(new);
+	return NULL;
+}
+
+static bool insert_type(struct policydb *db, char *key, struct type_datum *type)
+{
+	const u32 count = type->value;
+	const u32 index = count - 1;
+	struct flex_array *attrs, *types, *names;
+	struct ebitmap *self;
+	u32 i;
+
+	attrs = grow_type_array(db->type_attr_map_array, count);
+	if (!attrs)
+		return false;
+	types = grow_type_array(db->type_val_to_struct_array, count);
+	if (!types)
+		goto free_attrs;
+	names = grow_type_array(db->sym_val_to_name[SYM_TYPES], count);
+	if (!names)
+		goto free_types;
+
+	self = flex_array_get(attrs, index);
+	ebitmap_init(self);
+	if (ebitmap_set_bit(self, index, 1) ||
+	    flex_array_put_ptr(types, index, type, GFP_ATOMIC) ||
+	    flex_array_put_ptr(names, index, key, GFP_ATOMIC))
+		goto free_self;
+
+	for (i = 0; i < db->p_roles.nprim; i++) {
+		if (ebitmap_set_bit(&db->role_val_to_struct[i]->types, index, 1))
+			goto undo_roles;
+	}
+
+	/* Insertion is the last operation that can fail under policy_rwlock. */
+	if (symtab_insert(&db->p_types, key, type))
+		goto undo_roles;
+
+	flex_array_free(db->type_attr_map_array);
+	flex_array_free(db->type_val_to_struct_array);
+	flex_array_free(db->sym_val_to_name[SYM_TYPES]);
+	db->type_attr_map_array = attrs;
+	db->type_val_to_struct_array = types;
+	db->sym_val_to_name[SYM_TYPES] = names;
+	db->p_types.nprim = count;
+	return true;
+
+undo_roles:
+	while (i)
+		ebitmap_set_bit(&db->role_val_to_struct[--i]->types, index, 0);
+free_self:
+	ebitmap_destroy(self);
+	flex_array_free(names);
+free_types:
+	flex_array_free(types);
+free_attrs:
+	flex_array_free(attrs);
+	return false;
+}
+#endif
+
 static bool add_type(struct policydb *db, const char *type_name, bool attr)
 {
-    struct type_datum *type = symtab_search(&db->p_types, type_name);
-    if (type) {
-        pr_warn("Type %s already exists\n", type_name);
-        return true;
-    }
+	struct type_datum *type;
+	char *key;
+	u32 value;
 
-    u32 value = db->p_types.nprim + 1;
+	if (symtab_search(&db->p_types, type_name))
+		return true;
 
-    type = (struct type_datum *)kzalloc(sizeof(struct type_datum), KSU_SEPOL_GFP);
-    if (!type) {
-        pr_err("add_type: alloc type_datum failed.\n");
-        return false;
-    }
+	/* The avtab key encodes type identifiers in 16 bits. */
+	if (db->p_types.nprim >= U16_MAX)
+		return false;
+	value = db->p_types.nprim + 1;
+	type = kzalloc(sizeof(*type), KSU_SEPOL_GFP);
+	if (!type) {
+		pr_err("add_type: alloc type_datum failed.\n");
+		return false;
+	}
 
-    type->primary = 1;
-    type->value = value;
-    type->attribute = attr;
+	type->primary = 1;
+	type->value = value;
+	type->attribute = attr;
+	key = kstrdup(type_name, KSU_SEPOL_GFP);
+	if (!key) {
+		pr_err("add_type: alloc key failed.\n");
+		kfree(type);
+		return false;
+	}
 
-    char *key = kstrdup(type_name, KSU_SEPOL_GFP);
-    if (!key) {
-        pr_err("add_type: alloc key failed.\n");
-        kfree(type);
-        return false;
-    }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0) && !defined(CONFIG_IS_HW_HISI)
+	if (insert_type(db, key, type))
+		return true;
+	pr_err("%s: failed to extend type tables\n", __func__);
+	kfree(key);
+	kfree(type);
+	return false;
+#else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
     /*
      * Grow the arrays before touching the symtab or nprim. kvrealloc() frees
@@ -829,115 +923,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	return true;
-#else
-	// flex_array is not extensible, we need to create a new bigger one instead
-	struct flex_array *new_type_attr_map_array =
-		flex_array_alloc(sizeof(struct ebitmap), db->p_types.nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
-
-	struct flex_array *new_type_val_to_struct =
-		flex_array_alloc(sizeof(struct type_datum *), db->p_types.nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
-
-	struct flex_array *new_val_to_name_types =
-		flex_array_alloc(sizeof(char *), db->symtab[SYM_TYPES].nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
-
-	if (!new_type_attr_map_array) {
-		pr_err("add_type: alloc type_attr_map_array failed\n");
-		return false;
-	}
-
-	if (!new_type_val_to_struct) {
-		pr_err("add_type: alloc type_val_to_struct failed\n");
-		return false;
-	}
-
-	if (!new_val_to_name_types) {
-		pr_err("add_type: alloc val_to_name failed\n");
-		return false;
-	}
-
-	// preallocate so we don't have to worry about the put ever failing
-	if (flex_array_prealloc(new_type_attr_map_array, 0, db->p_types.nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
-		pr_err("add_type: prealloc type_attr_map_array failed\n");
-		return false;
-	}
-
-	if (flex_array_prealloc(new_type_val_to_struct, 0, db->p_types.nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
-		pr_err("add_type: prealloc type_val_to_struct_array failed\n");
-		return false;
-	}
-
-	if (flex_array_prealloc(new_val_to_name_types, 0,
-				db->symtab[SYM_TYPES].nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
-		pr_err("add_type: prealloc val_to_name_types failed\n");
-		return false;
-	}
-
-	int j;
-	void *old_elem;
-	// copy the old data or pointers to new flex arrays
-	for (j = 0; j < db->type_attr_map_array->total_nr_elements; j++) {
-		old_elem = flex_array_get(db->type_attr_map_array, j);
-		if (old_elem)
-			flex_array_put(new_type_attr_map_array, j, old_elem,
-				       GFP_ATOMIC | __GFP_ZERO);
-	}
-
-	for (j = 0; j < db->type_val_to_struct_array->total_nr_elements; j++) {
-		old_elem = flex_array_get_ptr(db->type_val_to_struct_array, j);
-		if (old_elem)
-			flex_array_put_ptr(new_type_val_to_struct, j, old_elem,
-					   GFP_ATOMIC | __GFP_ZERO);
-	}
-
-	for (j = 0; j < db->symtab[SYM_TYPES].nprim; j++) {
-		old_elem =
-			flex_array_get_ptr(db->sym_val_to_name[SYM_TYPES], j);
-		if (old_elem)
-			flex_array_put_ptr(new_val_to_name_types, j, old_elem,
-					   GFP_ATOMIC | __GFP_ZERO);
-	}
-
-	// store the pointer of old flex arrays first, when assigning new ones we
-	// should free it
-	struct flex_array *old_fa;
-
-	old_fa = db->type_attr_map_array;
-	db->type_attr_map_array = new_type_attr_map_array;
-	if (old_fa) {
-		flex_array_free(old_fa);
-	}
-
-	ebitmap_init(flex_array_get(db->type_attr_map_array, value - 1));
-	ebitmap_set_bit(flex_array_get(db->type_attr_map_array, value - 1),
-			value - 1, 1);
-
-	old_fa = db->type_val_to_struct_array;
-	db->type_val_to_struct_array = new_type_val_to_struct;
-	if (old_fa) {
-		flex_array_free(old_fa);
-	}
-	flex_array_put_ptr(db->type_val_to_struct_array, value - 1, type,
-			   GFP_ATOMIC | __GFP_ZERO);
-
-	old_fa = db->sym_val_to_name[SYM_TYPES];
-	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
-	if (old_fa) {
-		flex_array_free(old_fa);
-	}
-	flex_array_put_ptr(db->sym_val_to_name[SYM_TYPES], value - 1, key,
-			   GFP_ATOMIC | __GFP_ZERO);
-
-	int i;
-	for (i = 0; i < db->p_roles.nprim; ++i) {
-		ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
-	}
-	return true;
+#endif
 #endif
 }
 
