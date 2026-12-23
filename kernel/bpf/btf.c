@@ -1433,13 +1433,13 @@ static int btf_add_type(struct btf_verifier_env *env, struct btf_type *t)
 		struct btf_type **new_types;
 		u32 expand_by, new_size;
 
-		if (btf->types_size == BTF_MAX_TYPE) {
+		if (btf->types_size == BTF_MAX_TYPE + 1) {
 			btf_verifier_log(env, "Exceeded max num of types");
 			return -E2BIG;
 		}
 
 		expand_by = max_t(u32, btf->types_size >> 2, 16);
-		new_size = min_t(u32, BTF_MAX_TYPE,
+		new_size = min_t(u32, BTF_MAX_TYPE + 1,
 				 btf->types_size + expand_by);
 
 		new_types = kvcalloc(new_size, sizeof(*new_types),
@@ -4213,12 +4213,16 @@ static int btf_check_all_metas(struct btf_verifier_env *env)
 	while (cur < end) {
 		struct btf_type *t = cur;
 		s32 meta_size;
+		int err;
 
 		meta_size = btf_check_meta(env, t, end - cur);
 		if (meta_size < 0)
 			return meta_size;
 
-		btf_add_type(env, t);
+		/* A dropped entry would shift the IDs of all following types. */
+		err = btf_add_type(env, t);
+		if (err)
+			return err;
 		cur += meta_size;
 		env->log_type_id++;
 	}
