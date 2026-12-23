@@ -1161,9 +1161,14 @@ skip_init_ctx:
 out_free:
 	bpf_jit_binary_free(header);
 	prog->aux->extable = NULL;
-	prog->bpf_func = NULL;
-	prog->jited = 0;
-	prog->jited_len = 0;
+	/* Only a subprogram's second pass replaces an existing JIT entry.
+	 * Otherwise bpf_prog_select_runtime() may still need the interpreter.
+	 */
+	if (extra_pass) {
+		prog->bpf_func = NULL;
+		prog->jited = 0;
+		prog->jited_len = 0;
+	}
 	prog = orig_prog;
 out_off:
 	kfree(ctx.offset);
@@ -1174,6 +1179,19 @@ out:
 		bpf_jit_prog_release_other(prog, prog == orig_prog ?
 					   tmp : orig_prog);
 	return prog;
+}
+
+void bpf_jit_free(struct bpf_prog *prog)
+{
+	struct arm64_jit_data *jit_data = prog->aux->jit_data;
+
+	/* A sibling may fail compilation before our final pass. */
+	if (jit_data) {
+		kfree(jit_data->ctx.offset);
+		kfree(jit_data);
+		prog->aux->jit_data = NULL;
+	}
+	bpf_jit_free_common(prog);
 }
 
 bool bpf_jit_supports_atomic_ops(void)
