@@ -916,11 +916,7 @@ void bpf_jit_binary_free(struct bpf_binary_header *hdr)
 	bpf_jit_uncharge_modmem(pages);
 }
 
-/* This symbol is only overridden by archs that have different
- * requirements than the usual eBPF JITs, f.e. when they only
- * implement cBPF JIT, do not set images read-only, etc.
- */
-void __weak bpf_jit_free(struct bpf_prog *fp)
+void bpf_jit_free_common(struct bpf_prog *fp)
 {
 	if (fp->jited) {
 		struct bpf_binary_header *hdr = bpf_jit_binary_hdr(fp);
@@ -931,6 +927,12 @@ void __weak bpf_jit_free(struct bpf_prog *fp)
 	}
 
 	bpf_prog_unlock_free(fp);
+}
+
+/* Architectures with private JIT state can release it before common teardown. */
+void __weak bpf_jit_free(struct bpf_prog *fp)
+{
+	bpf_jit_free_common(fp);
 }
 
 int bpf_jit_get_func_addr(const struct bpf_prog *prog,
