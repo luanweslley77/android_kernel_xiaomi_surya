@@ -461,8 +461,43 @@ static int symbols_collect(struct object *obj)
 	return 0;
 }
 
+/*
+ * LTO can leave multiple seq_file definitions in vmlinux. The BPF
+ * iterator helpers expect exactly the one reached through meta->seq.
+ * __bpf_md_ptr wraps this field in an anonymous union on arm64.
+ */
+static uint32_t iter_seq_id(const struct btf *btf, const struct btf_type *meta)
+{
+	const struct btf_member *m = (const struct btf_member *)(meta + 1);
+	const struct btf_type *ptr, *target;
+	const char *name;
+
+	if (!BTF_INFO_VLEN(meta->info))
+		return 0;
+	if (!m->name_off && !m->offset) {
+		const struct btf_type *u = btf__type_by_id(btf, m->type);
+
+		if (!u || !btf_is_union(u) || !BTF_INFO_VLEN(u->info))
+			return 0;
+		m = (const struct btf_member *)(u + 1);
+	}
+
+	name = btf__name_by_offset(btf, m->name_off);
+	ptr = btf__type_by_id(btf, m->type);
+	if (!name || strcmp(name, "seq") || m->offset ||
+	    !ptr || btf_kind(ptr) != BTF_KIND_PTR)
+		return 0;
+	target = btf__type_by_id(btf, ptr->type);
+	if (!target || !btf_is_struct(target))
+		return 0;
+	name = btf__name_by_offset(btf, target->name_off);
+	return name && !strcmp(name, "seq_file") ? ptr->type : 0;
+}
+
 static int symbols_resolve(struct object *obj)
 {
+	struct btf_id *seq_file = btf_id__find(obj->structs, "seq_file");
+	uint32_t seq_id = 0;
 	int err = -1;
 	struct btf *btf;
 	uint32_t type_cnt, type_id;
@@ -515,11 +550,23 @@ static int symbols_resolve(struct object *obj)
 			goto out;
 		}
 
+		if (seq_file && btf_is_struct(type) && !strcmp(str, "bpf_iter_meta")) {
+			uint32_t target = iter_seq_id(btf, type);
+
+			if (!target || (seq_id && seq_id != target)) {
+				pr_err("FAILED invalid or ambiguous bpf_iter_meta.seq at ID %u\n",
+				       type_id);
+				goto out;
+			}
+			seq_id = target;
+		}
 		id = btf_id__find(list, str);
 		if (id && !id->id)
 			id->id = type_id;
 	}
 
+	if (seq_id)
+		seq_file->id = seq_id;
 	err = 0;
 out:
 	btf__free(btf);
