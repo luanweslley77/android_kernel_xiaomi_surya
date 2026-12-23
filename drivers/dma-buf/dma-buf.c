@@ -75,6 +75,49 @@ static void dmabuf_dent_put(struct dma_buf *dmabuf)
 }
 
 
+struct dma_buf *dma_buf_iter_begin(void)
+{
+	struct dma_buf *ret = NULL, *dmabuf;
+
+	/*
+	 * The list lock does not protect a dmabuf's file refcount, so it can
+	 * drop to zero while iterating. Take a reference only if it is still
+	 * alive, so a concurrently released buffer is skipped instead of
+	 * resurrected.
+	 */
+	mutex_lock(&db_list.lock);
+	list_for_each_entry(dmabuf, &db_list.head, list_node) {
+		if (atomic_long_inc_not_zero(&dmabuf->file->f_count)) {
+			ret = dmabuf;
+			break;
+		}
+	}
+	mutex_unlock(&db_list.lock);
+	return ret;
+}
+
+struct dma_buf *dma_buf_iter_next(struct dma_buf *dmabuf)
+{
+	struct dma_buf *ret = NULL, *pos = dmabuf;
+
+	/*
+	 * Keep the current buffer's reference while walking the list so
+	 * dmabuf stays linked until after the lock is dropped. Then release
+	 * it without touching the debug reference accounting, which was not
+	 * incremented for this internal reference.
+	 */
+	mutex_lock(&db_list.lock);
+	list_for_each_entry_continue(pos, &db_list.head, list_node) {
+		if (atomic_long_inc_not_zero(&pos->file->f_count)) {
+			ret = pos;
+			break;
+		}
+	}
+	mutex_unlock(&db_list.lock);
+	fput(dmabuf->file);
+	return ret;
+}
+
 static char *dmabuffs_dname(struct dentry *dentry, char *buffer, int buflen)
 {
 	struct dma_buf *dmabuf;
