@@ -19,6 +19,7 @@
 #define pr_fmt(fmt) "bpf_jit: " fmt
 
 #include <linux/bpf.h>
+#include <linux/bitfield.h>
 #include <linux/filter.h>
 #include <linux/printk.h>
 #include <linux/skbuff.h>
@@ -29,6 +30,7 @@
 #include <asm/debug-monitors.h>
 #include <asm/extable.h>
 #include <asm/memory.h>
+#include <asm/ptrace.h>
 #include <asm/set_memory.h>
 
 #include "bpf_jit.h"
@@ -391,31 +393,64 @@ static int emit_lse_atomic(const struct bpf_insn *insn,
 	return 0;
 }
 
-/*
- * This kernel's arm64 fixup_exception() only redirects the PC. Clear the
- * result before a faultable load, then resume at the next instruction if
- * the address was unmapped. The source and destination may be identical.
- */
-static int add_probe_entry(struct jit_ctx *ctx)
+#define BPF_FIXUP_OFFSET_MASK	GENMASK(26, 0)
+#define BPF_FIXUP_REG_MASK	GENMASK(31, 27)
+
+int arm64_bpf_fixup_exception(const struct exception_table_entry *ex,
+			      struct pt_regs *regs)
 {
-	struct exception_table_entry *ex;
+	off_t offset = FIELD_GET(BPF_FIXUP_OFFSET_MASK, ex->fixup);
+	int dst_reg = FIELD_GET(BPF_FIXUP_REG_MASK, ex->fixup);
+
+	regs->regs[dst_reg] = 0;
+	regs->pc = (unsigned long)&ex->fixup - offset;
+	return 1;
+}
+
+/* For accesses to BTF pointers, add an entry to the exception table */
+static int add_exception_handler(const struct bpf_insn *insn,
+				 struct jit_ctx *ctx,
+				 int dst_reg)
+{
+	off_t offset;
 	unsigned long pc;
-	long delta;
+	struct exception_table_entry *ex;
 
 	if (!ctx->image)
+		/* First pass */
 		return 0;
+
+	if (BPF_MODE(insn->code) != BPF_PROBE_MEM)
+		return 0;
+
 	if (!ctx->prog->aux->extable ||
 	    WARN_ON_ONCE(ctx->exentry_idx >= ctx->prog->aux->num_exentries))
 		return -EINVAL;
 
-	ex = &ctx->prog->aux->extable[ctx->exentry_idx++];
+	ex = &ctx->prog->aux->extable[ctx->exentry_idx];
 	pc = (unsigned long)&ctx->image[ctx->idx - 1];
-	delta = pc - (unsigned long)&ex->insn;
-	if (delta >= 0 || delta < INT_MIN)
+
+	offset = pc - (long)&ex->insn;
+	if (WARN_ON_ONCE(offset >= 0 || offset < INT_MIN))
 		return -ERANGE;
-	ex->insn = delta;
-	/* Both the fields and the instructions are four bytes apart. */
-	ex->fixup = delta;
+	ex->insn = offset;
+
+	/*
+	 * Since the extable follows the program, the fixup offset is always
+	 * negative and limited to BPF_JIT_REGION_SIZE. Store a positive value
+	 * to keep things simple, and put the destination register in the upper
+	 * bits. We don't need to worry about buildtime or runtime sort
+	 * modifying the upper bits because the table is already sorted, and
+	 * isn't part of the main exception table.
+	 */
+	offset = (long)&ex->fixup - (pc + AARCH64_INSN_SIZE);
+	if (!FIELD_FIT(BPF_FIXUP_OFFSET_MASK, offset))
+		return -ERANGE;
+
+	ex->fixup = FIELD_PREP(BPF_FIXUP_OFFSET_MASK, offset) |
+		    FIELD_PREP(BPF_FIXUP_REG_MASK, dst_reg);
+
+	ctx->exentry_idx++;
 	return 0;
 }
 
@@ -439,6 +474,7 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 			  BPF_CLASS(code) == BPF_JMP;
 	u8 jmp_cond;
 	s32 jmp_offset;
+	int ret;
 
 #define check_imm(bits, imm) do {				\
 	if ((((imm) > 0) && ((imm) >> (bits))) ||		\
@@ -780,39 +816,25 @@ emit_cond_jmp:
 	case BPF_LDX | BPF_PROBE_MEM | BPF_H:
 	case BPF_LDX | BPF_PROBE_MEM | BPF_B:
 	case BPF_LDX | BPF_PROBE_MEM | BPF_DW:
-	{
-		const bool probe = BPF_MODE(code) == BPF_PROBE_MEM;
-		u8 base = src, index = tmp;
-
 		emit_a64_mov_i(1, tmp, off, ctx);
-		if (probe) {
-			/* Only canonical kernel addresses may reach the load. */
-			emit(A64_ADD(1, tmp, src, tmp), ctx);
-			emit(A64_MOVZ(1, dst, 0, 0), ctx);
-			emit(A64_ASR(1, tmp2, tmp, VA_BITS), ctx);
-			emit(A64_ADD_I(1, tmp2, tmp2, 1), ctx);
-			emit(A64_CBNZ(1, tmp2, 2), ctx);
-			base = tmp;
-			index = A64_ZR;
-		}
 		switch (BPF_SIZE(code)) {
 		case BPF_W:
-			emit(A64_LDR32(dst, base, index), ctx);
+			emit(A64_LDR32(dst, src, tmp), ctx);
 			break;
 		case BPF_H:
-			emit(A64_LDRH(dst, base, index), ctx);
+			emit(A64_LDRH(dst, src, tmp), ctx);
 			break;
 		case BPF_B:
-			emit(A64_LDRB(dst, base, index), ctx);
+			emit(A64_LDRB(dst, src, tmp), ctx);
 			break;
 		case BPF_DW:
-			emit(A64_LDR64(dst, base, index), ctx);
+			emit(A64_LDR64(dst, src, tmp), ctx);
 			break;
 		}
-		if (probe)
-			return add_probe_entry(ctx);
+		ret = add_exception_handler(insn, ctx, dst);
+		if (ret)
+			return ret;
 		break;
-	}
 
 	/* speculation barrier */
 	case BPF_ST | BPF_NOSPEC:
