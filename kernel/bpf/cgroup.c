@@ -224,30 +224,14 @@ static bool hierarchy_allows_attach(struct cgroup *cgrp,
  * Note that parent's F_ALLOW_OVERRIDE-type program is yielding
  * to programs in this cgroup
  */
-static int compute_effective_progs(struct cgroup *cgrp,
-				   enum bpf_attach_type type,
-				   struct bpf_prog_array **array)
+static int populate_effective_progs(struct cgroup *p,
+				    enum bpf_attach_type type,
+				    struct bpf_prog_array *progs)
 {
 	struct bpf_prog_array_item *item;
-	struct bpf_prog_array *progs;
 	struct bpf_prog_list *pl;
-	struct cgroup *p = cgrp;
 	int cnt = 0;
 
-	/* count number of effective programs by walking parents */
-	do {
-		if (cnt == 0 || (p->bpf.flags[type] & BPF_F_ALLOW_MULTI))
-			cnt += prog_list_length(&p->bpf.progs[type]);
-		p = cgroup_parent(p);
-	} while (p);
-
-	progs = bpf_prog_array_alloc(cnt, GFP_KERNEL);
-	if (!progs)
-		return -ENOMEM;
-
-	/* populate the array with effective progs */
-	cnt = 0;
-	p = cgrp;
 	do {
 		if (cnt > 0 && !(p->bpf.flags[type] & BPF_F_ALLOW_MULTI))
 			continue;
@@ -264,6 +248,29 @@ static int compute_effective_progs(struct cgroup *cgrp,
 		}
 	} while ((p = cgroup_parent(p)));
 
+	return cnt;
+}
+
+static int compute_effective_progs(struct cgroup *cgrp,
+				   enum bpf_attach_type type,
+				   struct bpf_prog_array **array)
+{
+	struct bpf_prog_array *progs;
+	struct cgroup *p = cgrp;
+	int cnt = 0;
+
+	/* count number of effective programs by walking parents */
+	do {
+		if (cnt == 0 || (p->bpf.flags[type] & BPF_F_ALLOW_MULTI))
+			cnt += prog_list_length(&p->bpf.progs[type]);
+		p = cgroup_parent(p);
+	} while (p);
+
+	progs = bpf_prog_array_alloc(cnt, GFP_KERNEL);
+	if (!progs)
+		return -ENOMEM;
+
+	populate_effective_progs(cgrp, type, progs);
 	*array = progs;
 	return 0;
 }
@@ -675,20 +682,28 @@ static struct bpf_prog_list *find_detach_entry(struct list_head *progs,
  *			     recomputing the array in place.
  *
  * @cgrp: The cgroup which descendants to travers
- * @prog: A program to detach or NULL
- * @link: A link to detach or NULL
+ * @target: The exact attachment being removed
  * @type: Type of detach operation
  */
-static void purge_effective_progs(struct cgroup *cgrp, struct bpf_prog *prog,
-				  struct bpf_cgroup_link *link,
+static void purge_effective_progs(struct cgroup *cgrp,
+				  struct bpf_prog_list *target,
 				  enum bpf_attach_type type)
 {
+	struct cgroup *parent = cgroup_parent(cgrp);
+	struct bpf_prog_array *inherited = NULL;
 	struct cgroup_subsys_state *css;
 	struct bpf_prog_array *progs;
 	struct bpf_prog_list *pl;
 	struct list_head *head;
 	struct cgroup *cg;
 	int pos;
+
+	/* Removing the last local program may uncover an overridden
+	 * ancestor. A dummy alone would leave that program missing.
+	 */
+	if (parent && list_is_singular(&cgrp->bpf.progs[type]))
+		inherited = rcu_dereference_protected(parent->bpf.effective[type],
+						      lockdep_is_held(&cgroup_mutex));
 
 	/* recompute effective prog array in place */
 	css_for_each_descendant_pre(css, &cgrp->self) {
@@ -706,7 +721,7 @@ static void purge_effective_progs(struct cgroup *cgrp, struct bpf_prog *prog,
 			list_for_each_entry(pl, head, node) {
 				if (!prog_list_prog(pl))
 					continue;
-				if (pl->prog == prog && pl->link == link)
+				if (pl == target)
 					goto found;
 				pos++;
 			}
@@ -715,6 +730,16 @@ static void purge_effective_progs(struct cgroup *cgrp, struct bpf_prog *prog,
 		/* no link or prog match, skip the cgroup of this layer */
 		continue;
 found:
+		/* With no more specific program, the new array is exactly
+		 * the parent's. Borrow it under cgroup_mutex until readers
+		 * of our own array have finished using its storage slots.
+		 */
+		if (!pos && inherited) {
+			desc->bpf.inactive = rcu_replace_pointer(
+				desc->bpf.effective[type], inherited,
+				lockdep_is_held(&cgroup_mutex));
+			continue;
+		}
 		progs = rcu_dereference_protected(
 				desc->bpf.effective[type],
 				lockdep_is_held(&cgroup_mutex));
@@ -722,6 +747,25 @@ found:
 		/* Remove the program from the array */
 		WARN_ONCE(bpf_prog_array_delete_safe_at(progs, pos),
 			  "Failed to purge a prog from array at index %d", pos);
+	}
+
+	if (!inherited)
+		return;
+
+	synchronize_rcu();
+	css_for_each_descendant_pre(css, &cgrp->self) {
+		struct cgroup *desc = container_of(css, struct cgroup, self);
+
+		progs = desc->bpf.inactive;
+		if (!progs)
+			continue;
+		/* At most one newly visible ancestor replaces the removed
+		 * entry. Rebuild from the lists to omit any old dummies.
+		 */
+		pos = populate_effective_progs(parent, type, progs);
+		progs->items[pos].prog = NULL;
+		rcu_assign_pointer(desc->bpf.effective[type], progs);
+		desc->bpf.inactive = NULL;
 	}
 }
 
@@ -761,7 +805,7 @@ int __cgroup_bpf_detach(struct cgroup *cgrp, struct bpf_prog *prog,
 		/* if update effective array failed replace the prog with a dummy prog*/
 		pl->prog = old_prog;
 		pl->link = link;
-		purge_effective_progs(cgrp, old_prog, link, type);
+		purge_effective_progs(cgrp, pl, type);
 	}
 
 	/* now can actually delete it from this cgroup list */
