@@ -436,8 +436,10 @@ int __cgroup_bpf_attach(struct cgroup *cgrp,
 			enum bpf_attach_type type, u32 flags)
 {
 	u32 saved_flags = (flags & (BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI));
+	u32 old_flags = cgrp->bpf.flags[type];
 	struct list_head *progs = &cgrp->bpf.progs[type];
 	struct bpf_prog *old_prog = NULL;
+	struct bpf_cgroup_storage *old_storage[MAX_BPF_CGROUP_STORAGE_TYPE];
 	struct bpf_cgroup_storage *storage[MAX_BPF_CGROUP_STORAGE_TYPE] = {};
 	struct bpf_cgroup_storage *new_storage[MAX_BPF_CGROUP_STORAGE_TYPE] = {};
 	struct bpf_prog_list *pl;
@@ -478,6 +480,7 @@ int __cgroup_bpf_attach(struct cgroup *cgrp,
 
 	if (pl) {
 		old_prog = pl->prog;
+		bpf_cgroup_storages_assign(old_storage, pl->storage);
 	} else {
 		pl = kmalloc(sizeof(*pl), GFP_KERNEL);
 		if (!pl) {
@@ -504,15 +507,16 @@ int __cgroup_bpf_attach(struct cgroup *cgrp,
 	return 0;
 
 cleanup:
+	cgrp->bpf.flags[type] = old_flags;
 	if (old_prog) {
 		pl->prog = old_prog;
 		pl->link = NULL;
-	}
-	bpf_cgroup_storages_free(new_storage);
-	if (!old_prog) {
+		bpf_cgroup_storages_assign(pl->storage, old_storage);
+	} else {
 		list_del(&pl->node);
 		kfree(pl);
 	}
+	bpf_cgroup_storages_free(new_storage);
 	return err;
 }
 
@@ -523,7 +527,6 @@ static void replace_effective_prog(struct cgroup *cgrp,
 				   enum bpf_attach_type type,
 				   struct bpf_cgroup_link *link)
 {
-	struct bpf_prog_array_item *item;
 	struct cgroup_subsys_state *css;
 	struct bpf_prog_array *progs;
 	struct bpf_prog_list *pl;
@@ -556,8 +559,8 @@ found:
 		progs = rcu_dereference_protected(
 				desc->bpf.effective[type],
 				lockdep_is_held(&cgroup_mutex));
-		item = &progs->items[pos];
-		WRITE_ONCE(item->prog, link->link.prog);
+		/* A failed detach allocation can leave dummy entries. */
+		WARN_ON_ONCE(bpf_prog_array_update_at(progs, pos, link->link.prog));
 	}
 }
 
@@ -566,7 +569,6 @@ found:
  *                          to descendants
  * @cgrp: The cgroup which descendants to traverse
  * @link: A link for which to replace BPF program
- * @type: Type of attach operation
  *
  * Must be called with cgroup_mutex held.
  */
@@ -575,12 +577,26 @@ static int __cgroup_bpf_replace(struct cgroup *cgrp,
 				struct bpf_prog *new_prog)
 {
 	struct list_head *progs = &cgrp->bpf.progs[link->type];
+	enum bpf_cgroup_storage_type stype;
 	struct bpf_prog *old_prog;
 	struct bpf_prog_list *pl;
 	bool found = false;
+	int err;
 
 	if (link->link.prog->type != new_prog->type)
 		return -EINVAL;
+
+	err = bpf_prog_attach_check_attach_type(new_prog, link->type);
+	if (err)
+		return err;
+
+	/* In-place updates only replace item->prog. Both programs must
+	 * use the very same maps for each storage slot, including NULL.
+	 */
+	for_each_cgroup_storage_type(stype)
+		if (link->link.prog->aux->cgroup_storage[stype] !=
+		    new_prog->aux->cgroup_storage[stype])
+			return -EINVAL;
 
 	list_for_each_entry(pl, progs, node) {
 		if (pl->link == link) {
@@ -1062,9 +1078,9 @@ int __cgroup_bpf_run_filter_skb(struct sock *sk,
 
 	if (type == BPF_CGROUP_INET_EGRESS) {
 		ret = BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(
-			cgrp->bpf.effective[type], skb, __bpf_prog_run_save_cb);
+			&cgrp->bpf.effective[type], skb, __bpf_prog_run_save_cb);
 	} else {
-		ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], skb,
+		ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[type], skb,
 					    __bpf_prog_run_save_cb);
 		ret = (ret == 1 ? 0 : -EPERM);
 	}
@@ -1095,7 +1111,7 @@ int __cgroup_bpf_run_filter_sk(struct sock *sk,
 	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
 	int ret;
 
-	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], sk,
+	ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[type], sk,
 				    bpf_prog_run);
 	return ret == 1 ? 0 : -EPERM;
 }
@@ -1144,10 +1160,10 @@ int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,
 
 	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
 	if (flags)
-		ret = BPF_PROG_RUN_ARRAY_CG_FLAGS(cgrp->bpf.effective[type],
+		ret = BPF_PROG_RUN_ARRAY_CG_FLAGS(&cgrp->bpf.effective[type],
 						  &ctx, bpf_prog_run, flags);
 	else
-		ret = BPF_PROG_RUN_ARRAY_CG_SOCK_ADDR(cgrp->bpf.effective[type],
+		ret = BPF_PROG_RUN_ARRAY_CG_SOCK_ADDR(&cgrp->bpf.effective[type],
 						      &ctx, bpf_prog_run);
 
 	return ret == 1 ? 0 : -EPERM;
@@ -1177,7 +1193,7 @@ int __cgroup_bpf_run_filter_sock_ops(struct sock *sk,
 	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
 	int ret;
 
-	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], sock_ops,
+	ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[type], sock_ops,
 				    bpf_prog_run);
 	return ret == 1 ? 0 : -EPERM;
 }
@@ -1196,7 +1212,7 @@ int __cgroup_bpf_check_dev_permission(short dev_type, u32 major, u32 minor,
 
 	rcu_read_lock();
 	cgrp = task_dfl_cgroup(current);
-	allow = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], &ctx,
+	allow = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[type], &ctx,
 				      bpf_prog_run);
 	rcu_read_unlock();
 
@@ -1328,7 +1344,7 @@ int __cgroup_bpf_run_filter_sysctl(struct ctl_table_header *head,
 
 	rcu_read_lock();
 	cgrp = task_dfl_cgroup(current);
-	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], &ctx,
+	ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[type], &ctx,
 				    bpf_prog_run);
 	rcu_read_unlock();
 
@@ -1424,7 +1440,7 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
 	}
 
 	lock_sock(sk);
-	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[BPF_CGROUP_SETSOCKOPT],
+	ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[BPF_CGROUP_SETSOCKOPT],
 				    &ctx, bpf_prog_run);
 	release_sock(sk);
 
@@ -1517,7 +1533,7 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
 	}
 
 	lock_sock(sk);
-	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[BPF_CGROUP_GETSOCKOPT],
+	ret = BPF_PROG_RUN_ARRAY_CG(&cgrp->bpf.effective[BPF_CGROUP_GETSOCKOPT],
 				    &ctx, bpf_prog_run);
 	release_sock(sk);
 

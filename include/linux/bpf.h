@@ -1031,7 +1031,7 @@ u64 bpf_event_output(struct bpf_map *map, u64 flags, void *meta, u64 meta_size,
 /* an array of programs to be executed under rcu_lock.
  *
  * Typical usage:
- * ret = BPF_PROG_RUN_ARRAY(&bpf_prog_array, ctx, BPF_PROG_RUN);
+ * ret = BPF_PROG_RUN_ARRAY(&bpf_prog_array, ctx, bpf_prog_run);
  *
  * the structure returned by bpf_prog_array_alloc() should be populated
  * with program pointers and the last pointer must be NULL.
@@ -1106,8 +1106,11 @@ static inline void bpf_reset_run_ctx(struct bpf_run_ctx *old_ctx)
 
 typedef u32 (*bpf_prog_run_fn)(const struct bpf_prog *prog, const void *ctx);
 
+/* Pass the address of the RCU slot. Passing its value would fetch the
+ * array before the reader is protected, even with forced inlining.
+ */
 static __always_inline u32
-__bpf_prog_run_array_cg(const struct bpf_prog_array __rcu *array_rcu,
+__bpf_prog_run_array_cg(struct bpf_prog_array __rcu * const *array_rcu,
 			const void *ctx, bpf_prog_run_fn run_prog,
 			bool mask_low_bit, u32 *ret_flags)
 {
@@ -1120,7 +1123,7 @@ __bpf_prog_run_array_cg(const struct bpf_prog_array __rcu *array_rcu,
 
 	migrate_disable();
 	rcu_read_lock();
-	array = rcu_dereference(array_rcu);
+	array = rcu_dereference(*array_rcu);
 	item = &array->items[0];
 	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
 	while ((prog = READ_ONCE(item->prog))) {
@@ -1142,7 +1145,7 @@ __bpf_prog_run_array_cg(const struct bpf_prog_array __rcu *array_rcu,
 }
 
 static __always_inline u32
-BPF_PROG_RUN_ARRAY_CG_FLAGS(const struct bpf_prog_array __rcu *array_rcu,
+BPF_PROG_RUN_ARRAY_CG_FLAGS(struct bpf_prog_array __rcu * const *array_rcu,
 			    const void *ctx, bpf_prog_run_fn run_prog,
 			    u32 *ret_flags)
 {
@@ -1151,21 +1154,21 @@ BPF_PROG_RUN_ARRAY_CG_FLAGS(const struct bpf_prog_array __rcu *array_rcu,
 }
 
 static __always_inline u32
-BPF_PROG_RUN_ARRAY_CG_SOCK_ADDR(const struct bpf_prog_array __rcu *array_rcu,
+BPF_PROG_RUN_ARRAY_CG_SOCK_ADDR(struct bpf_prog_array __rcu * const *array_rcu,
 				const void *ctx, bpf_prog_run_fn run_prog)
 {
 	return __bpf_prog_run_array_cg(array_rcu, ctx, run_prog, true, NULL);
 }
 
 static __always_inline u32
-BPF_PROG_RUN_ARRAY_CG(const struct bpf_prog_array __rcu *array_rcu,
+BPF_PROG_RUN_ARRAY_CG(struct bpf_prog_array __rcu * const *array_rcu,
 		      const void *ctx, bpf_prog_run_fn run_prog)
 {
 	return __bpf_prog_run_array_cg(array_rcu, ctx, run_prog, false, NULL);
 }
 
 static __always_inline u32
-BPF_PROG_RUN_ARRAY(const struct bpf_prog_array __rcu *array_rcu,
+BPF_PROG_RUN_ARRAY(struct bpf_prog_array __rcu * const *array_rcu,
 		   const void *ctx, bpf_prog_run_fn run_prog)
 {
 	const struct bpf_prog_array_item *item;
@@ -1177,7 +1180,7 @@ BPF_PROG_RUN_ARRAY(const struct bpf_prog_array __rcu *array_rcu,
 
 	migrate_disable();
 	rcu_read_lock();
-	array = rcu_dereference(array_rcu);
+	array = rcu_dereference(*array_rcu);
 	if (unlikely(!array))
 		goto out;
 	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
@@ -1283,6 +1286,8 @@ extern const struct bpf_verifier_ops tc_cls_act_analyzer_ops;
 extern const struct bpf_verifier_ops xdp_analyzer_ops;
 
 struct bpf_prog *bpf_prog_get(u32 ufd);
+int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
+				      enum bpf_attach_type attach_type);
 struct bpf_prog *bpf_prog_get_type_dev(u32 ufd, enum bpf_prog_type type,
 				       bool attach_drv);
 void bpf_prog_add(struct bpf_prog *prog, int i);
