@@ -68,7 +68,15 @@ static DEFINE_MUTEX(lmk_read_lock);
 /* The reclaim thread is the sole producer and still holds task_lock(). */
 static void report_lmk_kill(struct task_struct *tsk)
 {
-	struct lmk_event event = {
+	struct lmk_event event;
+
+	/* lmkd only counts group leaders. TIF_MEMDIE is set even if a
+	 * signal failed or the queue was full, so track delivery separately.
+	 */
+	if (tsk->pid != tsk->tgid || tsk->signal->simple_lmk_reported)
+		return;
+
+	event = (struct lmk_event) {
 		.pid = tsk->pid,
 		.tgid = tsk->tgid,
 		.uid = __kuid_val(task_uid(tsk)),
@@ -79,19 +87,15 @@ static void report_lmk_kill(struct task_struct *tsk)
 		.start_time = nsec_to_clock_t(tsk->real_start_time),
 	};
 
-	/* The reclaim thread marks the group with TIF_MEMDIE after the
-	 * first signal. A successful resend is not a second kill.
-	 */
-	if (tsk_is_oom_victim(tsk))
-		return;
-
 	strscpy(event.comm, tsk->comm, sizeof(event.comm));
 	strreplace(event.comm, '\n', ' ');
 	/* lmkd requires a nonblank tenth field even for an unnamed task. */
 	if (!*skip_spaces(event.comm))
 		strscpy(event.comm, "?", sizeof(event.comm));
-	if (kfifo_put(&lmk_events, event))
+	if (kfifo_put(&lmk_events, event)) {
+		tsk->signal->simple_lmk_reported = true;
 		wake_up_interruptible(&lmk_event_wait);
+	}
 }
 
 static ssize_t lmk_event_read(struct file *file, char __user *buf,
