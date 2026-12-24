@@ -2909,8 +2909,8 @@ out_put_prog:
 	return err;
 }
 
-static int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
-					     enum bpf_attach_type attach_type)
+int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
+				      enum bpf_attach_type attach_type)
 {
 	switch (prog->type) {
 	case BPF_PROG_TYPE_CGROUP_SOCK:
