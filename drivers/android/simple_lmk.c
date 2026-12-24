@@ -49,7 +49,8 @@ static atomic_t needs_reap = ATOMIC_INIT(0);
 static atomic_t nr_killed = ATOMIC_INIT(0);
 
 /* Android lmkd reads one record per pread(0) in in-kernel LMK mode.
- * Keep this distinct from oom:mark_victim and never allocate on reclaim.
+ * Its 255-byte buffer fits the entire record. Smaller readers can retry
+ * with 192 bytes after -EMSGSIZE. Never allocate on reclaim.
  */
 struct lmk_event {
 	pid_t pid, tgid;
@@ -78,8 +79,17 @@ static void report_lmk_kill(struct task_struct *tsk)
 		.start_time = nsec_to_clock_t(tsk->real_start_time),
 	};
 
+	/* The reclaim thread marks the group with TIF_MEMDIE after the
+	 * first signal. A successful resend is not a second kill.
+	 */
+	if (tsk_is_oom_victim(tsk))
+		return;
+
 	strscpy(event.comm, tsk->comm, sizeof(event.comm));
 	strreplace(event.comm, '\n', ' ');
+	/* lmkd requires a nonblank tenth field even for an unnamed task. */
+	if (!*skip_spaces(event.comm))
+		strscpy(event.comm, "?", sizeof(event.comm));
 	if (kfifo_put(&lmk_events, event))
 		wake_up_interruptible(&lmk_event_wait);
 }
