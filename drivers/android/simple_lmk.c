@@ -5,12 +5,16 @@
 
 #define pr_fmt(fmt) "simple_lmk: " fmt
 
+#include <linux/cred.h>
 #include <linux/freezer.h>
+#include <linux/kfifo.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/moduleparam.h>
 #include <linux/oom.h>
+#include <linux/poll.h>
+#include <linux/proc_fs.h>
 #include <linux/ratelimit.h>
 #include <linux/sched/mm.h>
 #include <linux/sort.h>
@@ -43,6 +47,94 @@ static bool reclaim_active;
 static atomic_t needs_reclaim = ATOMIC_INIT(0);
 static atomic_t needs_reap = ATOMIC_INIT(0);
 static atomic_t nr_killed = ATOMIC_INIT(0);
+
+/* Android lmkd reads one record per pread(0) in in-kernel LMK mode.
+ * Keep this distinct from oom:mark_victim and never allocate on reclaim.
+ */
+struct lmk_event {
+	pid_t pid, tgid;
+	uid_t uid;
+	unsigned long min_flt, maj_flt, rss;
+	short adj;
+	u64 start_time;
+	char comm[TASK_COMM_LEN];
+};
+
+static DEFINE_KFIFO(lmk_events, struct lmk_event, 128);
+static DECLARE_WAIT_QUEUE_HEAD(lmk_event_wait);
+static DEFINE_MUTEX(lmk_read_lock);
+
+/* The reclaim thread is the sole producer and still holds task_lock(). */
+static void report_lmk_kill(struct task_struct *tsk)
+{
+	struct lmk_event event = {
+		.pid = tsk->pid,
+		.tgid = tsk->tgid,
+		.uid = __kuid_val(task_uid(tsk)),
+		.min_flt = READ_ONCE(tsk->min_flt),
+		.maj_flt = READ_ONCE(tsk->maj_flt),
+		.rss = get_mm_rss(tsk->mm),
+		.adj = READ_ONCE(tsk->signal->oom_score_adj),
+		.start_time = nsec_to_clock_t(tsk->real_start_time),
+	};
+
+	strscpy(event.comm, tsk->comm, sizeof(event.comm));
+	strreplace(event.comm, '\n', ' ');
+	if (kfifo_put(&lmk_events, event))
+		wake_up_interruptible(&lmk_event_wait);
+}
+
+static ssize_t lmk_event_read(struct file *file, char __user *buf,
+			      size_t count, loff_t *pos)
+{
+	struct lmk_event event;
+	char line[192];
+	ssize_t ret = -EAGAIN;
+	int len;
+
+	if (!count)
+		return 0;
+	mutex_lock(&lmk_read_lock);
+	if (!kfifo_peek(&lmk_events, &event))
+		goto out;
+
+	/* Simple LMK considers all tasks with a nonnegative adjustment. */
+	len = scnprintf(line, sizeof(line), "%d %u %d %lu %lu %lu %hd 0 %llu\n%s\n",
+			event.pid, event.uid, event.tgid, event.min_flt,
+			event.maj_flt, event.rss, event.adj, event.start_time,
+			event.comm);
+	ret = -EMSGSIZE;
+	if (count < len)
+		goto out;
+	ret = -EFAULT;
+	if (copy_to_user(buf, line, len))
+		goto out;
+	kfifo_skip(&lmk_events);
+	ret = len;
+out:
+	mutex_unlock(&lmk_read_lock);
+	return ret;
+}
+
+static unsigned int lmk_event_poll(struct file *file, poll_table *wait)
+{
+	poll_wait(file, &lmk_event_wait, wait);
+	return kfifo_is_empty(&lmk_events) ? 0 : POLLIN | POLLRDNORM;
+}
+
+static const struct file_operations lmk_event_fops = {
+	.read = lmk_event_read,
+	.poll = lmk_event_poll,
+	.llseek = noop_llseek,
+};
+
+static int __init lmk_event_init(void)
+{
+	if (!proc_create("lowmemorykiller", 0400, NULL, &lmk_event_fops))
+		return -ENOMEM;
+	return 0;
+}
+late_initcall(lmk_event_init);
 
 static int victim_cmp(const void *lhs_ptr, const void *rhs_ptr)
 {
@@ -264,7 +356,8 @@ static void scan_and_kill(void)
 		set_bit(MMF_OOM_VICTIM, &mm->flags);
 
 		/* Accelerate the victim's death by forcing the kill signal */
-		do_send_sig_info(SIGKILL, SEND_SIG_FORCED, vtsk, true);
+		if (!do_send_sig_info(SIGKILL, SEND_SIG_FORCED, vtsk, true))
+			report_lmk_kill(vtsk);
 
 		/*
 		 * Mark the thread group dead so that other kernel code knows,
