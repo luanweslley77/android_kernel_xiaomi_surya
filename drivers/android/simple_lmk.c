@@ -53,7 +53,7 @@ static atomic_t nr_killed = ATOMIC_INIT(0);
  * with 192 bytes after -EMSGSIZE. Never allocate on reclaim.
  */
 struct lmk_event {
-	pid_t pid, tgid;
+	pid_t tgid;
 	uid_t uid;
 	unsigned long min_flt, maj_flt, rss;
 	short adj;
@@ -68,26 +68,33 @@ static DEFINE_MUTEX(lmk_read_lock);
 /* The reclaim thread is the sole producer and still holds task_lock(). */
 static void report_lmk_kill(struct task_struct *tsk)
 {
+	struct task_struct *leader;
 	struct lmk_event event;
 
-	/* lmkd only counts group leaders. TIF_MEMDIE is set even if a
-	 * signal failed or the queue was full, so track delivery separately.
+	/* TIF_MEMDIE is set even if a signal failed or the queue was full,
+	 * so track delivery separately.
 	 */
-	if (tsk->pid != tsk->tgid || tsk->signal->simple_lmk_reported)
+	if (tsk->signal->simple_lmk_reported)
 		return;
 
+	/* find_lock_task_mm() may return a worker after the leader has
+	 * dropped its mm. Report the group to lmkd but read RSS from the
+	 * locked task. Avoid nesting task locks to copy a different comm.
+	 */
+	rcu_read_lock();
+	leader = READ_ONCE(tsk->group_leader);
 	event = (struct lmk_event) {
-		.pid = tsk->pid,
 		.tgid = tsk->tgid,
-		.uid = __kuid_val(task_uid(tsk)),
-		.min_flt = READ_ONCE(tsk->min_flt),
-		.maj_flt = READ_ONCE(tsk->maj_flt),
+		.uid = __kuid_val(task_uid(leader)),
+		.min_flt = READ_ONCE(leader->min_flt),
+		.maj_flt = READ_ONCE(leader->maj_flt),
 		.rss = get_mm_rss(tsk->mm),
 		.adj = READ_ONCE(tsk->signal->oom_score_adj),
-		.start_time = nsec_to_clock_t(tsk->real_start_time),
+		.start_time = nsec_to_clock_t(READ_ONCE(leader->real_start_time)),
 	};
+	strscpy(event.comm, tsk == leader ? tsk->comm : "?", sizeof(event.comm));
+	rcu_read_unlock();
 
-	strscpy(event.comm, tsk->comm, sizeof(event.comm));
 	strreplace(event.comm, '\n', ' ');
 	/* lmkd requires a nonblank tenth field even for an unnamed task. */
 	if (!*skip_spaces(event.comm))
@@ -114,7 +121,7 @@ static ssize_t lmk_event_read(struct file *file, char __user *buf,
 
 	/* Simple LMK considers all tasks with a nonnegative adjustment. */
 	len = scnprintf(line, sizeof(line), "%d %u %d %lu %lu %lu %hd 0 %llu\n%s\n",
-			event.pid, event.uid, event.tgid, event.min_flt,
+			event.tgid, event.uid, event.tgid, event.min_flt,
 			event.maj_flt, event.rss, event.adj, event.start_time,
 			event.comm);
 	ret = -EMSGSIZE;
