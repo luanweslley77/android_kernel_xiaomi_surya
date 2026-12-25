@@ -33,7 +33,7 @@ struct uid_data {
 	char package[KSU_MAX_PACKAGE_NAME];
 };
 
-static void crown_manager(const char *apk, struct list_head *uid_data)
+static bool crown_manager(const char *apk, struct list_head *uid_data)
 {
 	struct list_head *list = (struct list_head *)uid_data;
 	struct uid_data *np;
@@ -53,7 +53,7 @@ static void crown_manager(const char *apk, struct list_head *uid_data)
 
 	if (get_pkg_from_apk_dir_path(pkg, dir_path) < 0) {
 		pr_err("Failed to get package name from apk dir path: %s\n", dir_path);
-		return;
+		return false;
 	}
 	pr_info("manager pkg: %s\n", pkg);
 	target_pkg = pkg;
@@ -64,9 +64,11 @@ static void crown_manager(const char *apk, struct list_head *uid_data)
 			pr_info("Crowning manager: %s(uid=%d)\n", target_pkg, np->uid);
 			strscpy(manager_pkg, target_pkg, sizeof(manager_pkg));
 			ksu_set_manager_appid(np->uid);
-			break;
+			return true;
 		}
 	}
+
+	return false;
 }
 
 struct data_path {
@@ -157,10 +159,8 @@ FILLDIR_RETURN_TYPE my_actor(struct dir_context *ctx, const char *name,
 		list_add_tail(&data->list, my_ctx->data_path_list);
 	} else {
 		if ((namelen == 8) && (strncmp(name, "base.apk", namelen) == 0)) {
-			if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
+			if (maybe_manager_apk_dir(my_ctx->parent_dir))
 				snprintf((char *)my_ctx->private_data, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-				strcpy(cached_manager_apk_path, (char *)my_ctx->private_data);
-			}
 			return FILLDIR_ACTOR_STOP;
 		}
 	}
@@ -242,8 +242,11 @@ void search_manager(const char *path, int depth, struct list_head *uid_data)
 			if (unlikely(!is_manager))
 				goto skip_iterate;
 
-			stop = 1;
-			crown_manager(candidate_path, uid_data);
+			if (crown_manager(candidate_path, uid_data)) {
+				stop = 1;
+				strscpy(cached_manager_apk_path, candidate_path,
+					sizeof(cached_manager_apk_path));
+			}
 
 		skip_iterate:
 			list_del(&pos->list);
