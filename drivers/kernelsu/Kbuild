@@ -142,8 +142,12 @@ KSU_NEXT_MANAGER_HASH := 79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00
 endif
 
 ifdef KSU_MANAGER_PACKAGE
-ccflags-y += -DKSU_MANAGER_PACKAGE=\"$(KSU_MANAGER_PACKAGE)\"
-$(info -- KernelSU-Next Manager package name: $(KSU_MANAGER_PACKAGE))
+ksu_manager_pkg := $(strip $(KSU_MANAGER_PACKAGE))
+ifneq ($(words $(ksu_manager_pkg)),1)
+$(error KernelSU-Next: KSU_MANAGER_PACKAGE must specify exactly one package)
+endif
+ccflags-y += -DKSU_MANAGER_PACKAGE=\"$(ksu_manager_pkg)\"
+$(info -- KernelSU-Next Manager package name: $(ksu_manager_pkg))
 endif
 
 $(info -- KernelSU-Next Manager signature size: $(KSU_NEXT_MANAGER_SIZE))
