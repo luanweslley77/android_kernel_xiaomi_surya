@@ -301,7 +301,7 @@ int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
 		return 0;
 
 	filename = *filename_ptr;
-	if (IS_ERR(filename)) {
+	if (!filename || IS_ERR(filename)) {
 		return 0;
 	}
 
