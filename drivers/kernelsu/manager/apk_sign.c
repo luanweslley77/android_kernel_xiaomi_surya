@@ -97,17 +97,44 @@ static bool read_length_prefixed_end(struct file *fp, loff_t *pos, loff_t contai
 	return true;
 }
 
-static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned expected_size,
-			const char *expected_sha256)
+struct manager_certificate {
+	unsigned int size;
+	const char *sha256;
+};
+
+static const struct manager_certificate manager_certificates[] = {
+	{ 0x33b, "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6" }, /* KSU */
+	{ EXPECTED_MANAGER_SIZE, EXPECTED_MANAGER_HASH }, /* KernelSU-Next */
+	{ 0x39b, "593d4ce870c02468639efeef631e07ca4d852d63f154be56706229f9a5be0800" }, /* Wild */
+	{ 0x396, "7e0c6d7278a3bb8e364e0fcba95afaf3666cf5ff3c245a3b63c8833bd0445cc4" }, /* RSUNTK */
+	{ 0x384, "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b" }, /* 5ec1cff */
+};
+
+static bool manager_certificate_matches(unsigned int size, const char *sha256)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(manager_certificates); i++) {
+		if (manager_certificates[i].size == size &&
+		    !strcmp(manager_certificates[i].sha256, sha256))
+			return true;
+	}
+
+	return false;
+}
+
+static bool check_block(struct file *fp, loff_t *pos, loff_t block_end)
 {
 	loff_t signers_end, signer_end, signed_data_end, digests_end, certificates_end;
 	u32 certificate_size;
 
-	// v2 block: signers sequence -> first signer -> signed data -> digests
+	/* Require one signer covering the entire v2 signers sequence. */
 	if (!read_length_prefixed_end(fp, pos, block_end, &signers_end) ||
-		!read_length_prefixed_end(fp, pos, signers_end, &signer_end) ||
-		!read_length_prefixed_end(fp, pos, signer_end, &signed_data_end) ||
-		!read_length_prefixed_end(fp, pos, signed_data_end, &digests_end))
+	    signers_end != block_end ||
+	    !read_length_prefixed_end(fp, pos, signers_end, &signer_end) ||
+	    signer_end != signers_end ||
+	    !read_length_prefixed_end(fp, pos, signer_end, &signed_data_end) ||
+	    !read_length_prefixed_end(fp, pos, signed_data_end, &digests_end))
 		return false;
 
 	*pos = digests_end;
@@ -119,9 +146,6 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
 		return false;
 
 #define CERT_MAX_LENGTH 1024
-	if (certificate_size != expected_size)
-		return false;
-
 	if (certificate_size > CERT_MAX_LENGTH) {
 		pr_info("cert length overlimit\n");
 		return false;
@@ -141,13 +165,10 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
 	hash_str[SHA256_DIGEST_SIZE * 2] = '\0';
 
 	bin2hex(hash_str, digest, SHA256_DIGEST_SIZE);
-	pr_info("sha256: %s, expected: %s\n", hash_str, expected_sha256);
-	return strcmp(expected_sha256, hash_str) == 0;
+	return manager_certificate_matches(certificate_size, hash_str);
 }
 
-static __always_inline bool check_v2_signature(char *path,
-                                               unsigned expected_size,
-                                               const char *expected_sha256)
+static __always_inline bool check_v2_signature(char *path)
 {
 	unsigned char buffer[0x10] = { 0 };
 	u32 cd_offset, cd_size;
@@ -286,7 +307,7 @@ static __always_inline bool check_v2_signature(char *path,
 
 		if (id == 0x7109871au) {
 			v2_signing_blocks++;
-			v2_signing_valid = check_block(fp, &pos, pair_end, expected_size, expected_sha256);
+			v2_signing_valid = check_block(fp, &pos, pair_end);
 		} else if (id != 0x42726577u) { // APK verity padding
 			// https://cs.android.com/android/platform/superproject/+/android-latest-release:tools/apksig/src/main/java/com/android/apksig/internal/apk/ApkSigningBlockUtils.java;l=102;drc=ebe4dfd4fd6550c949a6c7c2427484bf5e96500b
 #ifdef CONFIG_KSU_DEBUG
@@ -367,5 +388,5 @@ int get_pkg_from_apk_dir_path(char *pkg, const char *path)
 
 bool is_manager_apk(char *path)
 {
-	return check_v2_signature(path, EXPECTED_MANAGER_SIZE, EXPECTED_MANAGER_HASH);
+	return check_v2_signature(path);
 }
