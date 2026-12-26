@@ -218,10 +218,14 @@ void apply_kernelsu_rules()
 		pr_info("SELinux permissive or disabled, apply rules!\n");
 	}
 
+	mutex_lock(&ksu_rules);
+
 #ifdef SELINUX_POLICY_INSTEAD_SELINUX_SS
-	struct selinux_policy *pol, *old_pol = selinux_state.policy;
+	struct selinux_policy *pol, *old_pol;
 	mutex_lock(&selinux_state.policy_mutex);
-	pol = ksu_dup_sepolicy(rcu_dereference_protected(old_pol, lockdep_is_held(&selinux_state.policy_mutex)));
+	old_pol = rcu_dereference_protected(selinux_state.policy,
+					    lockdep_is_held(&selinux_state.policy_mutex));
+	pol = ksu_dup_sepolicy(old_pol);
 	if (!pol) {
 		pr_err("failed to dup selinux_policy\n");
 		goto out_unlock;
@@ -237,6 +241,7 @@ void apply_kernelsu_rules()
 	reset_avc_cache();
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
+	mutex_unlock(&ksu_rules);
 #else
 
 	db = get_policydb();
@@ -272,6 +277,7 @@ do_stop_machine:
 out_reset_avc:
 	smp_mb();
 	reset_avc_cache();
+	mutex_unlock(&ksu_rules);
 #endif
 }
 
@@ -572,19 +578,20 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	}
 
 	if (copy_from_user(payload, user_data, (size_t)data_len)) {
-		ret = -EFAULT;
-		goto out_free;
+		kvfree(payload);
+		return -EFAULT;
 	}
 
 	if (!getenforce()) {
 		pr_info("SELinux permissive or disabled when handle policy!\n");
 	}
 
+	mutex_lock(&ksu_rules);
 	mutex_lock(&selinux_state.policy_mutex);
 
-	old_pol = selinux_state.policy;
-	pol = ksu_dup_sepolicy(rcu_dereference_protected(
-		old_pol, lockdep_is_held(&selinux_state.policy_mutex)));
+	old_pol = rcu_dereference_protected(selinux_state.policy,
+					    lockdep_is_held(&selinux_state.policy_mutex));
+	pol = ksu_dup_sepolicy(old_pol);
 	if (!pol) {
 		ret = -ENOMEM;
 		goto out_unlock;
@@ -647,6 +654,7 @@ out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 out_free:
 	kvfree(payload);
+	mutex_unlock(&ksu_rules);
 
 	return ret;
 }
@@ -734,8 +742,8 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		return -ENOMEM;
 
 	if (copy_from_user(payload, user_data, (size_t)data_len)) {
-		ret = -EFAULT;
-		goto out_free;
+		kvfree(payload);
+		return -EFAULT;
 	}
 
 	if (!getenforce()) {
@@ -747,7 +755,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ctx.ctx_payload = (void *)payload;
 	ctx.ctx_data_len = (u64)data_len;
 
-	rwlock_t *lock = ksu_get_policy_rwlock();
+	rwlock_t *lock;
+
+	mutex_lock(&ksu_rules);
+	lock = ksu_get_policy_rwlock();
 	if (!lock)
 		goto do_stop_machine;
 
@@ -787,6 +798,7 @@ out_done:
 
 out_free:
 	kvfree(payload);
+	mutex_unlock(&ksu_rules);
 
 	return ret;
 }
