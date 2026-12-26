@@ -68,6 +68,13 @@ ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
 
 obj-$(CONFIG_KSU) += kernelsu.o
 
+# surya: the driver is vendored inside the kernel tree, so the upstream
+# git-based version detection cannot see the standalone KernelSU-Next
+# history. Pin the v3.4.2 release (versionCode 33355) through the upstream
+# override hooks.
+KSU_VERSION_OVERRIDE ?= 33355
+KSU_VERSION_TAG_OVERRIDE ?= v3.4.2
+
 LPATH := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin
 MDIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
