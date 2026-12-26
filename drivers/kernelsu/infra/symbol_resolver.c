@@ -1,4 +1,5 @@
 #include <linux/kallsyms.h>
+#include "compat/kernel_compat.h"
 #include <linux/module.h>
 #include <linux/string.h>
 #include <linux/version.h>
