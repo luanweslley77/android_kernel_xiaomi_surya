@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/cred.h>
+#include <linux/ksu_selinux.h>
 
 #include "objsec.h"
 #include "security.h" // Samsung SELinux Porting
@@ -31,16 +32,12 @@ static inline u32 current_sid(void)
 }
 #endif
 
-#define KERNEL_SU_DOMAIN "ksu"
 #define KERNEL_SU_FILE "ksu_file"
 
-#define KERNEL_SU_CONTEXT "u:r:" KERNEL_SU_DOMAIN ":s0"
 #define KSU_FILE_CONTEXT "u:object_r:" KERNEL_SU_FILE ":s0"
 #define ZYGOTE_CONTEXT "u:r:zygote:s0"
 #define ADBD_CONTEXT "u:r:adbd:s0"
 #define INIT_CONTEXT "u:r:init:s0"
-
-void setup_selinux(const char *, struct cred *);
 
 void setenforce(bool);
 

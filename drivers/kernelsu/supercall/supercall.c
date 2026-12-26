@@ -11,6 +11,9 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/utsname.h> // utsname() and uts_sem
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
+#endif
 
 #include "uapi/supercall.h"
 #include "supercall/internal.h"
@@ -120,6 +123,10 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
     kfree(tw);
 }
 
+#ifdef CONFIG_KSU_SUSFS
+extern int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg);
+#endif
+
 int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
 			  void __user **arg)
 {
@@ -129,6 +136,18 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
 #ifdef CONFIG_KSU_DEBUG
 	pr_info("sys_reboot: intercepted call! magic: 0x%x id: %d\n", magic1,
 		magic2);
+#endif
+
+#ifdef CONFIG_KSU_SUSFS
+	/*
+	 * SUSFS v2 reboot ABI:
+	 * reboot(KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_*, payload)
+	 */
+	if (magic2 == SUSFS_MAGIC) {
+		if (current_uid().val != 0)
+			return 0;
+		return ksu_handle_susfs_cmd(cmd, arg);
+	}
 #endif
 
 	// Check if this is a request to install KSU fd
