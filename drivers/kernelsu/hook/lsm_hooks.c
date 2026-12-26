@@ -11,6 +11,18 @@
 #include "setuid_hook.h"
 #include "manager/throne_tracker.h"
 
+/*
+ * Legacy non-GKI devpts manual-hook ABI. The current KernelSU hook no
+ * longer rewrites devpts inode labels; keep the entry point for kernels
+ * which still invoke it from fs/devpts/inode.c.
+ */
+int ksu_handle_devpts(struct inode *inode)
+{
+    if (!inode || !inode->i_sb)
+        return -EINVAL;
+    return 0;
+}
+
 #ifndef KSU_KPROBES_HOOK
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0) ||                           \

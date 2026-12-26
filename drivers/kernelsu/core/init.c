@@ -41,7 +41,12 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
 	ksu_handle_execveat_ksud(fd, filename_ptr,
 				 (struct user_arg_ptr *)argv,
 				 (struct user_arg_ptr *)envp, flags);
-	return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp,
+	/*
+	 * The sucompat helper only receives a kernel filename here.  Do not
+	 * pass the struct user_arg_ptr pointer as a kernel argv array: the
+	 * SuLog path would interpret the union fields as string pointers.
+	 */
+	return ksu_handle_execveat_sucompat(fd, filename_ptr, NULL, NULL,
 					    flags);
 }
 
