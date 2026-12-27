@@ -399,7 +399,14 @@ struct mm_struct {
 	int map_count;				/* number of VMAs */
 
 	spinlock_t page_table_lock;		/* Protects page tables and some counters */
-	struct rw_semaphore mmap_sem;
+	/*
+	 * Keep the 4.14 name and expose the 5.x/6.x name as a CO-RE alias
+	 * for BPF programs (e.g. bpfLockContention) without changing layout.
+	 */
+	union {
+		struct rw_semaphore mmap_sem;
+		struct rw_semaphore mmap_lock;
+	};
 
 	struct list_head mmlist;		/* List of maybe swapped mm's.	These are globally strung
 						 * together off init_mm.mmlist, and are protected
