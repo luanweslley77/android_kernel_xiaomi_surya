@@ -1191,7 +1191,7 @@ __bpf_prog_run_array_cg_retval(struct bpf_prog_array __rcu * const *array_rcu,
 
 		run_ctx.prog_item = item;
 		func_ret = run_prog(prog, ctx);
-		if (!func_ret && !IS_ERR_VALUE((long)run_ctx.retval))
+		if (!func_ret)
 			run_ctx.retval = -EPERM;
 		item++;
 	}
