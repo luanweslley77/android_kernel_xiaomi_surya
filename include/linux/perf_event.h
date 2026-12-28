@@ -902,9 +902,11 @@ extern void perf_event_exit_task(struct task_struct *child);
 extern void perf_event_free_task(struct task_struct *task);
 extern void perf_event_delayed_put(struct task_struct *task);
 extern struct file *perf_event_get(unsigned int fd);
+#ifdef CONFIG_BPF_SYSCALL
 struct bpf_prog;
-int perf_event_attach_link(struct perf_event *event, struct bpf_prog *prog);
-void perf_event_detach_link(struct perf_event *event);
+extern int perf_event_attach_link(struct perf_event *event, struct bpf_prog *prog);
+extern void perf_event_detach_link(struct perf_event *event, struct bpf_prog *prog);
+#endif
 extern const struct perf_event *perf_get_event(struct file *file);
 extern const struct perf_event_attr *perf_event_attrs(struct perf_event *event);
 extern void perf_event_print_debug(void);

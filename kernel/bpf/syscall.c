@@ -2830,7 +2830,7 @@ static void bpf_perf_link_release(struct bpf_link *link)
 	struct bpf_perf_link *perf_link = container_of(link, struct bpf_perf_link, link);
 	struct perf_event *event = perf_link->perf_file->private_data;
 
-	perf_event_detach_link(event);
+	perf_event_detach_link(event, link->prog);
 	fput(perf_link->perf_file);
 }
 
@@ -2882,7 +2882,9 @@ static int bpf_perf_link_attach(const union bpf_attr *attr, struct bpf_prog *pro
 		bpf_link_cleanup(&link_primer);
 		goto out_put_file;
 	}
-	/* The event and link each own a reference until detach. */
+	/* The event consumes link_create()'s reference on success.
+	 * Take a separate reference for bpf_link_free().
+	 */
 	bpf_prog_inc(prog);
 
 	return bpf_link_settle(&link_primer);

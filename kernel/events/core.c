@@ -8828,7 +8828,7 @@ static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog 
 		/* hw breakpoint or kernel counter */
 		return -EINVAL;
 
-	if (event->prog)
+	if (READ_ONCE(event->prog))
 		return -EEXIST;
 
 	if (prog->type != BPF_PROG_TYPE_PERF_EVENT)
@@ -8861,7 +8861,7 @@ static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog 
 
 static void perf_event_free_bpf_handler(struct perf_event *event)
 {
-	struct bpf_prog *prog = event->prog;
+	struct bpf_prog *prog = READ_ONCE(event->prog);
 
 	if (!prog)
 		return;
@@ -8986,14 +8986,15 @@ int perf_event_attach_link(struct perf_event *event, struct bpf_prog *prog)
 	return ret;
 }
 
-void perf_event_detach_link(struct perf_event *event)
+void perf_event_detach_link(struct perf_event *event, struct bpf_prog *prog)
 {
 	struct perf_event_context *ctx = perf_event_ctx_lock(event);
 
-	perf_event_free_bpf_prog(event);
+	if (READ_ONCE(event->prog) == prog)
+		perf_event_free_bpf_prog(event);
 	perf_event_ctx_unlock(event, ctx);
 }
-#endif
+#endif /* CONFIG_BPF_SYSCALL */
 
 #ifdef CONFIG_HAVE_HW_BREAKPOINT
 void perf_bp_event(struct perf_event *bp, void *data)
