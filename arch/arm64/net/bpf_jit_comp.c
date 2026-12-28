@@ -469,8 +469,8 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		store = src;
 		result = bpf2a64[BPF_REG_0];
 		emit(A64_EOR(isdw, val, old, result), ctx);
-		/* On mismatch, skip the store, retry and barrier. */
-		emit(A64_CBNZ(isdw, val, 4), ctx);
+		/* Match CASAL's acquire semantics even on comparison failure. */
+		emit(A64_CBNZ(isdw, val, 3), ctx);
 		break;
 	default:
 		return -EINVAL;
