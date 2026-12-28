@@ -470,8 +470,6 @@ struct page *cma_alloc(struct cma *cma, size_t count, unsigned int align,
 	if (!count)
 		return NULL;
 
-	trace_cma_alloc_start(cma->name, count, align);
-
 	mask = cma_bitmap_aligned_mask(cma, align);
 	offset = cma_bitmap_aligned_offset(cma, align);
 	bitmap_maxno = cma_bitmap_maxno(cma);
@@ -479,6 +477,8 @@ struct page *cma_alloc(struct cma *cma, size_t count, unsigned int align,
 
 	if (bitmap_count > bitmap_maxno)
 		return NULL;
+
+	trace_cma_alloc_start(cma->name, count, align);
 
 	for (;;) {
 		mutex_lock(&cma->lock);
