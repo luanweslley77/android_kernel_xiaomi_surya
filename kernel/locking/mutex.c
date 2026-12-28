@@ -770,7 +770,8 @@ __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
 	preempt_disable();
 	mutex_acquire_nest(&lock->dep_map, subclass, 0, nest_lock, ip);
 
-	trace_contention_begin(lock, LCB_F_MUTEX | LCB_F_SPIN);
+	/* Android tracks one start time per waiter across spin/sleep retries. */
+	trace_contention_begin(lock, LCB_F_MUTEX);
 	if (__mutex_trylock(lock) ||
 	    mutex_optimistic_spin(lock, ww_ctx, use_ww_ctx, NULL)) {
 		/* got the lock, yay! */
@@ -820,7 +821,6 @@ __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
 		__mutex_set_flag(lock, MUTEX_FLAG_WAITERS);
 
 	set_current_state(state);
-	trace_contention_begin(lock, LCB_F_MUTEX);
 	for (;;) {
 		/*
 		 * Once we hold wait_lock, we're serialized against
@@ -866,14 +866,9 @@ __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
 		 * state back to RUNNING and fall through the next schedule(),
 		 * or we must see its unlock and acquire.
 		 */
-		if (__mutex_trylock(lock))
+		if (__mutex_trylock(lock) ||
+		    (first && mutex_optimistic_spin(lock, ww_ctx, use_ww_ctx, &waiter)))
 			break;
-		if (first) {
-			trace_contention_begin(lock, LCB_F_MUTEX | LCB_F_SPIN);
-			if (mutex_optimistic_spin(lock, ww_ctx, use_ww_ctx, &waiter))
-				break;
-			trace_contention_begin(lock, LCB_F_MUTEX);
-		}
 
 		spin_lock(&lock->wait_lock);
 	}
