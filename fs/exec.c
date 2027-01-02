@@ -1856,7 +1856,7 @@ static int __do_execve_file(int fd, struct filename *filename,
 	if (retval < 0)
 		goto out;
 
-	if (is_global_init(current->parent)) {
+	if (filename && is_global_init(current->parent)) {
 		if (unlikely(!strncmp(filename->name,
 					   HWCOMPOSER_BIN_PREFIX,
 					   strlen(HWCOMPOSER_BIN_PREFIX)))) {
@@ -1865,11 +1865,17 @@ static int __do_execve_file(int fd, struct filename *filename,
 		}
 	}
 
-	if (capable(CAP_SYS_ADMIN)) {
-		if (unlikely(!strcmp(filename->name, ZYGOTE32_BIN)))
-			atomic_set(&zygote32_pid, current->pid);
-		else if (unlikely(!strcmp(filename->name, ZYGOTE64_BIN)))
-			atomic_set(&zygote64_pid, current->pid);
+	if (filename) {
+		bool is_zygote32 = !strcmp(filename->name, ZYGOTE32_BIN);
+		bool is_zygote64 = !strcmp(filename->name, ZYGOTE64_BIN);
+
+		if (unlikely(is_zygote32 || is_zygote64) &&
+		    capable(CAP_SYS_ADMIN)) {
+			if (is_zygote32)
+				atomic_set(&zygote32_pid, current->pid);
+			else
+				atomic_set(&zygote64_pid, current->pid);
+		}
 	}
 
 	/* execve succeeded */
